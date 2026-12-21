@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline Character Sheets</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 4 58 19v26L32 60 6 45V19z' fill='%234a4458' stroke='%23d8d4c4' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M32 4v56M6 19l52 26M58 19 6 45' stroke='%23d8d4c4' stroke-width='2' opacity='.6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="sheet-files/style.css">
+  <!-- Loaded here, before the page is drawn, so a saved dark theme never flashes white -->
+  <script src="sheet-files/theme.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Offline Character Sheets</h1>
+    <nav>
+      <button data-nav="list">Characters</button>
+      <button data-nav="custom">Custom Content</button>
+    </nav>
+    <!-- Dark mode, page color and tab color buttons are added here by theme.js -->
+    <div id="themeBar" class="themebar"></div>
+  </header>
+
+  <!-- Shows the result of the Roll buttons (skills, ability checks, to hit) -->
+  <div id="rollBar" class="rollbar" hidden>
+    <div id="rollLatest"></div>
+    <div id="rollHistory"></div>
+    <button type="button" id="rollClear">Clear</button>
+  </div>
+
+  <div class="layout">
+    <main>
+      <section id="view-list"></section>
+      <section id="view-sheet" hidden></section>
+      <section id="view-custom" hidden></section>
+    </main>
+  </div>
+
+  <input type="file" id="importFile" accept=".json,application/json" hidden>
+
+  <script src="sheet-files/spells.js"></script>
+  <script src="sheet-files/app.js"></script>
+  <p class="hint" style="text-align:center;margin:24px 12px">Spell text from the System Reference Document 5.1 &copy; Wizards of the Coast LLC, used under the <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">Creative Commons Attribution 4.0 license</a>.</p>
+</body>
+</html>
