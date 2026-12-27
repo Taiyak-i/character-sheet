@@ -1,4 +1,4 @@
-/* Theme: light/dark mode plus custom page and tab colors.
+/* The Visuals menu: theme, light/dark mode, and every color a player can change.
    Loaded in the page <head> so the saved theme is applied before anything is drawn.
    Everything is stored in this browser under "dndlite.theme". */
 (function () {
@@ -35,6 +35,30 @@
   var DEFAULTS = {
     light: { page: PRESETS.page.light[0][1], tab: PRESETS.tab.light[0][1] },
     dark: { page: PRESETS.page.dark[0][1], tab: PRESETS.tab.dark[0][1] }
+  };
+  // Ready-made choices for titles, text and accents
+  var INKS = [["Ink", "#1c1c20"], ["Crimson", "#a3242b"], ["Bronze", "#8a6508"], ["Forest", "#2c6146"], ["Royal blue", "#24509a"], ["Plum", "#6d3f86"],
+    ["Ivory", "#f3ead6"], ["Rose", "#ef9a93"], ["Gold", "#dcb354"], ["Sage", "#a5cfae"], ["Sky", "#9dbdf0"], ["Lilac", "#ccb0ea"]];
+  // Colors every theme has. A theme adds its own under "parts".
+  var COLORS = [["page", "Page"], ["tab", "Tabs"], ["title", "Tab titles"], ["sub", "Section titles"], ["text", "Text"], ["bar", "Top bar"]];
+  var KEYS = ["page", "tab", "title", "sub", "text", "bar", "a1", "a2", "a3"];
+  // The themes in the Visuals menu (their looks are in themes.css). Each has its own starting colors for light and dark,
+  // a main accent (titles, frames) and a second one. Accents are [on light tabs, on dark tabs].
+  var STYLES = {
+    standard: { name: "Standard", about: "Clean cards", light: DEFAULTS.light, dark: DEFAULTS.dark,
+      parts: [["a1", "Accents"]] },
+    medieval: { name: "Medieval", about: "Vellum, ivy and painted initials",
+      light: { page: "#24405f", tab: "#ecdfc0" }, dark: { page: "#171018", tab: "#2e2036" }, header: [27, 20, 24],
+      accent: [[146, 32, 30], [232, 122, 104]], accent2: [[31, 74, 134], [142, 176, 230]], gilt: ["#b98a2c", "#c9a24a"], pigments: [[146, 32, 30], [31, 74, 134]],
+      parts: [["a1", "Red paint"], ["a2", "Blue paint"], ["a3", "Gold leaf"]] },
+    victorian: { name: "Victorian", about: "Wallpaper and engraved frames",
+      light: { page: "#1f3d34", tab: "#f1e9da" }, dark: { page: "#3a151d", tab: "#1c2a26" }, header: [22, 17, 18],
+      accent: [[122, 35, 51], [222, 184, 110]], accent2: [[31, 84, 66], [156, 200, 172]], gilt: ["#a9803a", "#c7a055"],
+      parts: [["a1", "Frames"], ["a2", "Fine rules"]] },
+    modern: { name: "Modern", about: "Bauhaus shapes on a Swiss grid",
+      light: { page: "#dde1e4", tab: "#ffffff" }, dark: { page: "#17191d", tab: "#24272d" }, header: [17, 17, 17],
+      accent: [[17, 17, 17], [245, 245, 245]], accent2: [[28, 78, 158], [138, 176, 238]], gilt: ["#f0b400", "#f0b400"], blocks: ["#d3261d", "#1c4e9e", "#f0b400"],
+      parts: [["a1", "Left column"], ["a2", "Middle column"], ["a3", "Right column"]] }
   };
 
   /* ============================================================
@@ -126,9 +150,11 @@
   /* ============================================================
      From one background color to every color the page needs
      ============================================================ */
-  function derive(hex) {
+  // `text` is the player's own text color, if they picked one
+  function derive(hex, text) {
     var bg = hexToRgb(hex) || [255, 255, 255];
     var fg = pickText(bg), dark = luminance(fg) > luminance(bg);
+    if (text) fg = hexToRgb(text) || fg;
     var tag = mix(bg, [138, 111, 196], dark ? 0.4 : 0.22);
     return {
       bg: bg, fg: fg, dark: dark,
@@ -151,7 +177,7 @@
     function set(name, v) { s.setProperty("--" + prefix + "-" + name, typeof v === "string" ? v : toHex(v)); }
     set("bg", d.bg); set("fg", d.fg); set("line", d.line); set("faint", d.faint); set("soft", d.soft);
     set("input", d.input); set("btn", d.btn); set("btn-hover", d.btnHover); set("muted", d.muted);
-    set("tag", d.tag); set("tag-fg", d.tagFg); set("warn", d.warn); set("ring", d.ring); set("gold", d.gold);
+    set("tag", d.tag); set("tag-fg", d.tagFg); set("warn", d.warn); set("ring", d.ring); set("gold", d.gold); set("accent2", d.accent2);
     set("scheme", d.dark ? "dark" : "light");
   }
 
@@ -160,6 +186,12 @@
      ============================================================ */
   var state = load();
 
+  // No colors of their own yet: { light: { page: null, ... }, dark: { ... } }
+  function blank() {
+    var o = { light: {}, dark: {} };
+    KEYS.forEach(function (k) { o.light[k] = o.dark[k] = null; });
+    return o;
+  }
   function load() {
     var raw = null;
     try { raw = JSON.parse(localStorage.getItem(KEY)); } catch (e) { raw = null; }
@@ -168,13 +200,22 @@
     try { prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) { }
     var st = {
       mode: raw.mode === "dark" || raw.mode === "light" ? raw.mode : (prefersDark ? "dark" : "light"),
-      colors: { light: { page: null, tab: null }, dark: { page: null, tab: null } }
+      style: STYLES.hasOwnProperty(raw.style) ? raw.style : "standard",
+      sets: {}, // colors picked while another theme was on; Standard's are in colors
+      schools: raw.schools !== false, // spell names tinted by school
+      colors: blank()
     };
     ["light", "dark"].forEach(function (m) {
-      ["page", "tab"].forEach(function (k) {
+      KEYS.forEach(function (k) {
         var v = raw.colors && raw.colors[m] && raw.colors[m][k];
         var rgb = hexToRgb(v);
         st.colors[m][k] = rgb ? toHex(rgb) : null;
+        Object.keys(STYLES).forEach(function (s) {
+          if (s === "standard") return;
+          var set = st.sets[s] = st.sets[s] || blank();
+          var r = raw.sets && raw.sets[s] && raw.sets[s][m] && hexToRgb(raw.sets[s][m][k]);
+          set[m][k] = r ? toHex(r) : null;
+        });
       });
     });
     return st;
@@ -182,23 +223,81 @@
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* private mode etc.: just don't remember */ }
   }
-  function current(key) {
-    return state.colors[state.mode][key] || DEFAULTS[state.mode][key];
+  // The person's own colors for the theme and mode that are on
+  function picked() {
+    return (state.style === "standard" ? state.colors : state.sets[state.style])[state.mode];
   }
+  function current(key) {
+    return picked()[key] || STYLES[state.style][state.mode][key] || shown[key];
+  }
+  var shown = {}; // what the theme itself uses for each color the player has not changed
+
+  // Subtle spell-name colors, one for each school of magic. Each is nudged until it is readable on the tab color.
+  var SCHOOL_COLORS = {
+    abjuration: [[62, 108, 176], [142, 180, 232]], conjuration: [[150, 104, 20], [222, 188, 118]],
+    divination: [[24, 122, 134], [126, 204, 212]], enchantment: [[176, 66, 126], [234, 158, 200]],
+    evocation: [[184, 68, 46], [240, 158, 136]], illusion: [[122, 82, 186], [190, 166, 240]],
+    necromancy: [[84, 116, 54], [170, 204, 138]], transmutation: [[160, 86, 32], [232, 170, 116]]
+  };
 
   /* ============================================================
      Apply the theme to the page
      ============================================================ */
-  var listeners = [];
+  var listeners = [], tabNow = null;
   function apply() {
-    var page = derive(current("page")), tab = derive(current("tab"));
+    var own = picked(), look = STYLES[state.style];
+    var page = derive(current("page")), tab = derive(current("tab"), own.text);
+    var a1 = hexToRgb(own.a1), a2 = hexToRgb(own.a2), s = root.style;
+    [page, tab].forEach(function (d) {
+      var i = d.dark ? 1 : 0;
+      if (look.accent) {
+        d.gold = look.blocks ? d.fg : a1 || ensure(look.accent[i], d.bg, d.fg, 4.5);
+        d.muted = ensure(d.muted, d.soft, d.fg, 4.6);
+      } else if (a1) d.gold = a1;
+      d.accent2 = a2 && !look.blocks ? a2 : look.accent2 ? ensure(look.accent2[i], d.bg, d.fg, 4.5) : d.gold;
+    });
     setVars("page", page);
     setVars("panel", tab);
 
-    var s = root.style;
-    var hbg = page.dark ? mix(page.bg, BLACK, 0.4) : [43, 43, 43];
+    // Titles: left alone unless the player picked a color, so each theme keeps its own treatment
+    function own1(name, v) { if (v) s.setProperty(name, v); else s.removeProperty(name); }
+    own1("--title-color", own.title);
+    own1("--sub-color", own.sub);
+
+    // Colors only one theme uses
+    var gilt = look.gilt ? look.gilt[tab.dark ? 1 : 0] : "transparent";
+    if (look.pigments) {
+      gilt = own.a3 || gilt;
+      [["vermilion", a1], ["azure", a2]].forEach(function (p, n) {
+        var c = p[1] || look.pigments[n], cream = [246, 234, 208];
+        s.setProperty("--" + p[0], toHex(c));
+        s.setProperty("--" + p[0] + "-fg", toHex(contrast(c, cream) >= 4.5 ? cream : pickText(c)));
+      });
+    }
+    if (look.blocks) look.blocks.forEach(function (c, n) {
+      var v = own["a" + (n + 1)] || c;
+      s.setProperty("--block" + (n + 1), v);
+      s.setProperty("--block" + (n + 1) + "-fg", contrast(hexToRgb(v), WHITE) >= 4.5 ? "#ffffff" : toHex(pickText(hexToRgb(v))));
+      shown["a" + (n + 1)] = c;
+    });
+    s.setProperty("--gilt", gilt);
+
+    var hbg = hexToRgb(own.bar) || look.header || (page.dark ? mix(page.bg, BLACK, 0.4) : [43, 43, 43]);
+    var hfg = contrast(hbg, [241, 241, 244]) >= 4.5 ? [241, 241, 244] : pickText(hbg);
     s.setProperty("--header-bg", toHex(hbg));
+    s.setProperty("--header-fg", toHex(hfg));
     s.setProperty("--header-gold", toHex(goldFor(hbg)));
+    var light = luminance(hbg) > 0.18; // the button for the page you are on
+    s.setProperty("--header-on", light ? toHex(hfg) : "#ece5d3");
+    s.setProperty("--header-on-fg", light ? toHex(hbg) : "#1c1c1c");
+
+    // Starting points for the color rows in the menu
+    if (!look.blocks) { shown.a1 = toHex(tab.gold); shown.a2 = toHex(tab.accent2); shown.a3 = gilt; }
+    shown.text = toHex(tab.fg);
+    shown.title = toHex(state.style === "medieval" || state.style === "modern" ? tab.fg : tab.gold);
+    shown.sub = own.title || toHex(state.style === "victorian" ? tab.accent2 : tab.gold);
+    shown.bar = toHex(hbg);
+    tabNow = tab;
 
     // Yellow note colors (messages and the roll bar), toned down in dark pages
     var nbg = page.dark ? [66, 58, 34] : [255, 246, 200];
@@ -210,7 +309,15 @@
     s.setProperty("--note-btn", toHex(mix(nbg, nfg, 0.1)));
     s.setProperty("--note-btn-hover", toHex(mix(nbg, nfg, 0.2)));
 
+    // Checked against the slightly different block color as well as the tab itself
+    Object.keys(SCHOOL_COLORS).forEach(function (k) {
+      var c = ensure(SCHOOL_COLORS[k][tab.dark ? 1 : 0], tab.bg, tab.fg, 4.5);
+      s.setProperty("--school-" + k, toHex(ensure(c, tab.soft, tab.fg, 4.5)));
+    });
+    root.setAttribute("data-schools", state.schools ? "on" : "off");
+
     root.setAttribute("data-theme", state.mode);
+    root.setAttribute("data-style", state.style);
     listeners.forEach(function (fn) { fn(); });
   }
   apply(); // immediately, so there is no flash of the wrong colors
@@ -247,7 +354,7 @@
         var dx = x + 0.5 - R, dy = y + 0.5 - R, r = Math.sqrt(dx * dx + dy * dy), i = (y * size + x) * 4;
         if (r > R) { d[i + 3] = 0; continue; }
         var h = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
-        var c = hsvToRgb(h, Math.min(1, r / (R - 1)), hsv.v);
+        var c = hsvToRgb(h, Math.min(1, r / (R - 1)), Math.max(0.85, hsv.v)); // kept bright so the hues can be told apart
         d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2]; d[i + 3] = 255;
       }
     }
@@ -259,77 +366,55 @@
     ctx.beginPath(); ctx.arc(mx, my, 7, 0, Math.PI * 2); ctx.lineWidth = 1.5; ctx.strokeStyle = "#fff"; ctx.stroke();
   }
 
-  function makePicker(key, label, title) {
-    var hsv = rgbToHsv(hexToRgb(current(key)));
-    var dragging = false;
-
-    var dot = el("span", { "class": "dot", "aria-hidden": "true" });
-    var btn = el("button", { type: "button", "class": "themebtn", "aria-haspopup": "dialog", "aria-expanded": "false" }, [dot, document.createTextNode(label)]);
-    var wrap = el("div", { "class": "theme-wrap" });
-
-    var pop = el("div", { "class": "popover panel", role: "dialog", "aria-label": title });
-    pop.hidden = true;
-    pop.appendChild(el("strong", { text: title }));
-
-    // Preset swatches
-    var swatches = [];
-    [["dark", "Dark tones"], ["light", "Light tones"]].forEach(function (g) {
-      pop.appendChild(el("div", { "class": "hint", text: g[1] }));
-      var row = el("div", { "class": "swatches" });
-      PRESETS[key][g[0]].forEach(function (p) {
-        var b = el("button", { type: "button", "class": "swatch", title: p[0], "aria-label": p[0] });
-        b.style.backgroundColor = p[1];
-        b.setAttribute("data-hex", p[1]);
-        b.addEventListener("click", function () { setColor(p[1]); });
-        swatches.push(b);
-        row.appendChild(b);
-      });
-      pop.appendChild(row);
-    });
-
-    // Color wheel + brightness
-    pop.appendChild(el("div", { "class": "hint", text: "Color wheel (any color)" }));
+  // One color editor, moved under whichever color row is open
+  function makeEditor() {
+    var key = null, hsv = { h: 0, s: 0, v: 0 }, dragging = false;
+    var box = el("div", { "class": "coloredit" });
+    var picks = el("div", { "class": "swatches" });
     var canvas = el("canvas", { width: "168", height: "168", "class": "wheel", "aria-label": "Color wheel" });
-    pop.appendChild(canvas);
     var slider = el("input", { type: "range", min: "0", max: "100", step: "1", "aria-label": "Brightness" });
-    pop.appendChild(el("label", { "class": "sliderrow" }, [document.createTextNode("Brightness "), slider]));
-
-    // Exact color + reset
     var hex = el("input", { type: "text", maxlength: "7", spellcheck: "false", "aria-label": "Hex color", "class": "hexin" });
     var reset = el("button", { type: "button", text: "Reset" });
-    pop.appendChild(el("div", { "class": "row" }, [el("label", {}, [document.createTextNode("Hex "), hex]), reset]));
+    var note = el("p", { "class": "colornote", role: "status" });
+    box.appendChild(picks);
+    box.appendChild(canvas);
+    box.appendChild(el("label", { "class": "sliderrow" }, [document.createTextNode("Brightness "), slider]));
+    box.appendChild(el("div", { "class": "row" }, [el("label", {}, [document.createTextNode("Hex "), hex]), reset]));
+    box.appendChild(note);
 
-    wrap.appendChild(btn);
-    wrap.appendChild(pop);
+    function put(v) { picked()[key] = v; save(); apply(); }
+    function setColor(h) { var rgb = hexToRgb(h); if (rgb) put(toHex(rgb)); }
+    function commit() { put(toHex(hsvToRgb(hsv.h, hsv.s, hsv.v))); }
 
-    function commit() {
-      state.colors[state.mode][key] = toHex(hsvToRgb(hsv.h, hsv.s, hsv.v));
-      save();
-      apply();
+    function open(k) {
+      key = k;
+      picks.textContent = "";
+      var list = k === "page" || k === "tab" ? PRESETS[k].light.concat(PRESETS[k].dark) : k === "bar" ? PRESETS.page.dark.concat(PRESETS.page.light) : INKS;
+      list.forEach(function (p) {
+        var b = el("button", { type: "button", "class": "swatch", title: p[0], "aria-label": p[0], "data-hex": p[1] });
+        b.style.backgroundColor = p[1];
+        b.addEventListener("click", function () { setColor(p[1]); });
+        picks.appendChild(b);
+      });
+      sync();
     }
-    function setColor(h) {
-      var rgb = hexToRgb(h);
-      if (!rgb) return;
-      state.colors[state.mode][key] = toHex(rgb);
-      save();
-      apply();
-    }
-
-    // Keep the controls in step with the saved color. The wheel position is only rebuilt
-    // when the color changed from somewhere else (preset, hex, reset, mode switch), so
-    // dragging never "loses" the hue when the color is very dark.
+    // Keep the controls in step with the saved color. The wheel position is only rebuilt when the color changed
+    // from somewhere else (preset, hex, reset, mode switch), so dragging never "loses" the hue when it is very dark.
     function sync() {
+      if (!key || !box.isConnected) return;
       var cur = current(key);
-      dot.style.backgroundColor = cur;
       if (toHex(hsvToRgb(hsv.h, hsv.s, hsv.v)) !== cur) hsv = rgbToHsv(hexToRgb(cur));
       slider.value = String(Math.round(hsv.v * 100));
       if (document.activeElement !== hex) hex.value = cur;
-      swatches.forEach(function (b) {
+      reset.disabled = !picked()[key];
+      [].forEach.call(picks.children, function (b) {
         var on = b.getAttribute("data-hex") === cur;
         b.classList.toggle("sel", on);
         b.setAttribute("aria-pressed", on ? "true" : "false");
       });
-      if (!pop.hidden) drawWheel(canvas, hsv);
+      var faint = (key === "title" || key === "sub" || key === "text") && picked()[key] && contrast(hexToRgb(cur), tabNow.bg) < 3;
+      note.textContent = faint ? "Hard to read on this tab color." : "";
+      drawWheel(canvas, hsv);
     }
     listeners.push(sync);
 
@@ -338,6 +423,7 @@
       var x = (e.clientX - r.left) * k - R, y = (e.clientY - r.top) * k - R;
       hsv.h = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
       hsv.s = Math.min(1, Math.sqrt(x * x + y * y) / (R - 1));
+      if (hsv.v < 0.35) hsv.v = 0.6; // nearly black hides any hue, so start from a mid brightness
       commit();
     }
     canvas.addEventListener("pointerdown", function (e) {
@@ -350,68 +436,131 @@
     function stop() { dragging = false; }
     canvas.addEventListener("pointerup", stop);
     canvas.addEventListener("pointercancel", stop);
-
     slider.addEventListener("input", function () { hsv.v = slider.value / 100; commit(); });
-    hex.addEventListener("input", function () {
-      var rgb = hexToRgb(hex.value);
-      if (rgb && /^#?[0-9a-f]{6}$/i.test(hex.value.trim())) setColor(hex.value);
-    });
+    hex.addEventListener("input", function () { if (/^#?[0-9a-f]{6}$/i.test(hex.value.trim())) setColor(hex.value); });
     hex.addEventListener("change", function () {
       if (hexToRgb(hex.value)) setColor(hex.value);
       hex.value = current(key);
     });
-    reset.addEventListener("click", function () {
-      state.colors[state.mode][key] = null;
-      save();
-      apply();
-    });
-
-    btn.addEventListener("click", function () {
-      if (openPicker && openPicker.pop === pop) { closePicker(false); return; }
-      closePicker(false);
-      pop.hidden = false;
-      btn.setAttribute("aria-expanded", "true");
-      openPicker = { pop: pop, btn: btn, wrap: wrap };
-      // place it under its button, kept inside the window
-      var rect = btn.getBoundingClientRect(), w = pop.offsetWidth || 250;
-      pop.style.top = Math.round(rect.bottom + 6) + "px";
-      pop.style.left = Math.round(Math.max(8, Math.min(rect.left, window.innerWidth - w - 8))) + "px";
-      sync();
-    });
-
-    sync();
-    return wrap;
+    reset.addEventListener("click", function () { put(null); });
+    return { box: box, open: open };
   }
 
   function buildUi() {
     var bar = document.getElementById("themeBar");
     if (!bar) return;
+    var btn = el("button", { type: "button", id: "visualsBtn", "class": "themebtn", "aria-haspopup": "dialog", "aria-expanded": "false", text: "Visuals" });
+    var pop = el("div", { "class": "popover panel visuals", role: "dialog", "aria-label": "Visuals" });
+    var wrap = el("div", { "class": "theme-wrap" }, [btn, pop]);
+    pop.hidden = true;
+    function part(title, body) { pop.appendChild(el("section", {}, [el("h4", { text: title }), body])); }
+    // A row of buttons where one is on
+    function choices(id, list, get, set) {
+      var row = el("div", { "class": "seg", id: id });
+      list.forEach(function (o) {
+        var b = el("button", { type: "button", "data-v": o[0], text: o[1] });
+        b.addEventListener("click", function () { set(o[0]); save(); apply(); });
+        listeners.push(function () {
+          var on = get() === o[0];
+          b.classList.toggle("sel", on);
+          b.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        row.appendChild(b);
+      });
+      return row;
+    }
 
-    var modeBtn = el("button", { type: "button", id: "modeBtn", "class": "themebtn" });
-    modeBtn.addEventListener("click", function () {
-      state.mode = state.mode === "dark" ? "light" : "dark";
+    // Theme
+    var styles = el("div", { "class": "stylepick" });
+    Object.keys(STYLES).forEach(function (k) {
+      var b = el("button", { type: "button", "class": "styleopt", "data-v": k, title: STYLES[k].about },
+        [el("i", { "aria-hidden": "true" }), el("b", { text: STYLES[k].name })]);
+      b.addEventListener("click", function () { state.style = k; save(); apply(); });
+      listeners.push(function () {
+        b.classList.toggle("sel", state.style === k);
+        b.setAttribute("aria-pressed", state.style === k ? "true" : "false");
+      });
+      styles.appendChild(b);
+    });
+    part("Theme", styles);
+    part("Light or dark", choices("modePick", [["light", "Light"], ["dark", "Dark"]], function () { return state.mode; }, function (v) { state.mode = v; }));
+    part("Spell names", choices("schoolPick", [["on", "Colored by school"], ["off", "Plain"]],
+      function () { return state.schools ? "on" : "off"; }, function (v) { state.schools = v === "on"; }));
+
+    // Colors: the shared ones, then the ones only this theme has
+    var rows = el("div", { "class": "colorrows" }), editor = makeEditor(), openKey = null, builtFor = "";
+    var resetAll = el("button", { type: "button", id: "resetColors", text: "Reset all colors" });
+    function toggleRow(key) {
+      openKey = openKey === key ? null : key;
+      if (editor.box.parentNode) editor.box.parentNode.removeChild(editor.box);
+      [].forEach.call(rows.querySelectorAll(".colorrow"), function (b) {
+        var on = b.getAttribute("data-key") === openKey;
+        b.setAttribute("aria-expanded", on ? "true" : "false");
+        if (on) {
+          b.parentNode.insertBefore(editor.box, b.nextSibling);
+          editor.open(openKey);
+          if (editor.box.scrollIntoView) editor.box.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
+    function drawRows() {
+      if (builtFor !== state.style) {
+        builtFor = state.style;
+        if (editor.box.parentNode) editor.box.parentNode.removeChild(editor.box);
+        rows.textContent = "";
+        COLORS.concat(STYLES[state.style].parts).forEach(function (c) {
+          var b = el("button", { type: "button", "class": "colorrow", "data-key": c[0], "aria-expanded": "false" },
+            [el("span", { "class": "dot", "aria-hidden": "true" }), el("span", { text: c[1] }), el("small", {})]);
+          b.addEventListener("click", function () { toggleRow(c[0]); });
+          rows.appendChild(b);
+        });
+        var again = openKey;
+        openKey = null;
+        if (again && rows.querySelector('[data-key="' + again + '"]')) toggleRow(again);
+      }
+      [].forEach.call(rows.querySelectorAll(".colorrow"), function (b) {
+        var k = b.getAttribute("data-key");
+        b.firstChild.style.backgroundColor = current(k);
+        b.lastChild.textContent = picked()[k] ? "changed" : "";
+      });
+      resetAll.disabled = !KEYS.some(function (k) { return picked()[k]; });
+    }
+    listeners.unshift(drawRows);
+    resetAll.addEventListener("click", function () {
+      KEYS.forEach(function (k) { picked()[k] = null; });
       save();
       apply();
     });
+    part("Colors", rows);
+    pop.lastChild.appendChild(resetAll);
     listeners.push(function () {
-      var dark = state.mode === "dark";
-      modeBtn.textContent = dark ? "☀︎ Light mode" : "☾ Dark mode";
-      modeBtn.setAttribute("aria-pressed", dark ? "true" : "false");
-      modeBtn.title = dark ? "Switch to light mode" : "Switch to dark mode";
+      resetAll.title = "Puts back the " + STYLES[state.style].name + " theme's own " + state.mode + " colors";
     });
+    bar.appendChild(wrap);
+    apply(); // fill everything in
 
-    bar.appendChild(modeBtn);
-    bar.appendChild(makePicker("page", "Page color", "Page background"));
-    bar.appendChild(makePicker("tab", "Tab color", "Tab background"));
-    apply(); // fill in the button labels
-
+    btn.addEventListener("click", function () {
+      if (openPicker) { closePicker(false); return; }
+      pop.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+      openPicker = { pop: pop, btn: btn, wrap: wrap };
+      // under the button, kept inside the window
+      var rect = btn.getBoundingClientRect(), top = Math.round(rect.bottom + 8);
+      pop.style.top = top + "px";
+      pop.style.maxHeight = "calc(100vh - " + (top + 10) + "px)";
+      pop.style.left = Math.round(Math.max(8, Math.min(rect.left, document.documentElement.clientWidth - pop.offsetWidth - 8))) + "px";
+    });
     document.addEventListener("pointerdown", function (e) {
       if (openPicker && !openPicker.wrap.contains(e.target)) closePicker(false);
     });
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && openPicker) closePicker(true);
     });
-    window.addEventListener("resize", function () { closePicker(false); });
+    // Only when the width changes: a phone's keyboard opening also counts as a resize
+    var wide = window.innerWidth;
+    window.addEventListener("resize", function () {
+      if (window.innerWidth !== wide) { wide = window.innerWidth; closePicker(false); }
+    });
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", buildUi);

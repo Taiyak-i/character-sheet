@@ -11,6 +11,14 @@
     "Incapacitated", "Invisible", "Paralyzed", "Petrified", "Poisoned",
     "Prone", "Restrained", "Stunned", "Unconscious"
   ];
+  // Relationship words: one for every 10 points. REL_BAD is -10 to -100, REL_GOOD is 10 to 100, and -9 to 9 is Neutral.
+  const REL_BAD = ["Wary", "Cold", "Distrustful", "Resentful", "Bitter", "Antagonistic", "Hostile", "Hateful", "Vengeful", "Nemesis"];
+  const REL_GOOD = ["Acquainted", "Cordial", "Friendly", "Trusted", "Respected", "Allied", "Loyal", "Devoted", "Cherished", "Unbreakable"];
+  const REL_KINDS = ["Person", "Place", "Organization"];
+  const relWord = (v) => {
+    const n = Math.floor(Math.abs(v) / 10);
+    return n === 0 ? "Neutral" : (v < 0 ? REL_BAD : REL_GOOD)[n - 1];
+  };
   const SCHOOLS = [
     "Abjuration", "Conjuration", "Divination", "Enchantment",
     "Evocation", "Illusion", "Necromancy", "Transmutation"
@@ -130,8 +138,11 @@
     return {
       id: uid(),
       name: "New Character",
-      cls: "",
-      classes: [],    // additional classes: { name, level }
+      cls: "",        // class name: one of CLASSES (classes.js), or any other name for a homebrew class
+      sub: "",        // subclass
+      classes: [],    // additional classes: { name, level, sub, hitDie }
+      choices: {},    // choices made in class abilities: { "class:Name:id": { note, picked } }
+      optional: [],   // optional class abilities that are switched on ("class:Name:id")
       level: 1,
       abilities: { str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10 },
       manaAbility: "int",
@@ -144,6 +155,9 @@
       prowess: { current: 0 },
       moves: [],      // move ids ("m:id", from Custom Content)
       spells: [],     // spell ids ("b:Name" built-in, "c:id" custom)
+      relations: [],  // reputation: { name, kind, value } with value from -100 to 100
+      book: [],       // wizards: which of those spells are in the spellbook
+      prepared: [],   // wizards: which spellbook spells are prepared today
       features: [],   // { name, source, desc }
       inventory: [],  // { name, qty, magic, attunable, attuned, desc }
       conditions: [],
@@ -167,6 +181,133 @@
     };
   }
 
+  /* ---------- Classes (data in classes.js) ---------- */
+  const CLASS_NAMES = Object.keys(CLASSES);
+  const classDef = (name) => (Object.prototype.hasOwnProperty.call(CLASSES, name) ? CLASSES[name] : null);
+  // Every class on the sheet, the primary one first. i is -1 for the primary class.
+  const classList = (c) => [{ i: -1, name: c.cls, level: c.level, sub: c.sub }]
+    .concat(c.classes.map((k, i) => ({ i, name: k.name, level: k.level, sub: k.sub })));
+  const classObj = (c, i) => (i < 0 ? c : c.classes[i]);
+  // Older sheets had the class typed in: "fighter" or "Fighter (Champion)" becomes the class from the list
+  function readClassName(text) {
+    const t = str(text), m = t.match(/^(.*?)\s*\((.+)\)$/);
+    const find = (x) => CLASS_NAMES.find((n) => n.toLowerCase().replace(/\s/g, "") === x.toLowerCase().replace(/\s/g, ""));
+    if (find(t)) return { name: find(t), sub: "" };
+    if (m && find(m[1])) return { name: find(m[1]), sub: m[2] };
+    return { name: t, sub: "" };
+  }
+  // Value of a { level: value } table at a class level (anything else is returned as it is)
+  function atLevel(v, level) {
+    if (!v || typeof v !== "object") return v;
+    const k = Object.keys(v).map(Number).filter((n) => n <= level);
+    return k.length ? v[Math.max.apply(null, k)] : null;
+  }
+  function usesAt(c, d, level) {
+    const u = atLevel(d.uses, level);
+    if (typeof u === "number") return u;
+    if (!u) return 0;
+    if (u === "pb") return profBonus(c);
+    if (u === "5L") return 5 * level;
+    if (u === "2int") return Math.max(2, 2 * mod(c.abilities.int));
+    if (u === "1+cha") return Math.max(0, 1 + mod(c.abilities.cha));
+    return Math.max(1, mod(c.abilities[u]));
+  }
+  // How much mana or prowess an ability gives back
+  function gainOf(c, d, level) {
+    const n = d.gain.n;
+    if (n === "max") return d.gain.pool === "mana" ? maxMana(c) : maxProwess(c);
+    if (n === "L") return level;
+    if (n === "L/2") return Math.ceil(level / 2);
+    if (n === "pb/2") return Math.ceil(profBonus(c) / 2);
+    return n;
+  }
+  const featKey = (name, id) => "class:" + name + ":" + id;
+  // The class, level and definition behind an ability on the sheet (null for custom abilities)
+  function classFeat(c, f) {
+    const p = str(f && f.from).split(":");
+    if (p[0] !== "class") return null;
+    const k = classList(c).find((x) => x.name === p[1]), cd = classDef(p[1]);
+    const d = cd && cd.features.find((x) => x.id === p[2]);
+    return k && d ? { d, level: k.level, name: p[1] } : null;
+  }
+  // The abilities a class has at a level, with the chosen optional rules applied
+  function featuresAt(c, name, level) {
+    const on = (id) => c.optional.includes(featKey(name, id));
+    const all = classDef(name).features.filter((d) => d.level <= level && (!d.optional || on(d.id)) && (!d.needs || on(d.needs)));
+    return all.filter((d) => !all.some((x) => x.replaces === d.id));
+  }
+  // Keep the class abilities on the sheet in step with the classes and levels. Uses left are kept.
+  function syncClassFeatures(c) {
+    const old = {}, done = {}, list = [];
+    c.features.forEach((f) => { if (f.from.indexOf("class:") === 0) old[f.from] = f; });
+    classList(c).forEach((k) => {
+      if (!classDef(k.name) || done[k.name]) return;
+      done[k.name] = true;
+      const mine = [];
+      featuresAt(c, k.name, k.level).forEach((d) => {
+        const key = featKey(k.name, d.id), max = usesAt(c, d, k.level), was = old[key];
+        const uses = was ? was.uses + Math.max(0, max - was.maxUses) : max;
+        mine.push({ name: d.name, source: k.name, desc: "", activation: d.act || "", maxUses: max, uses: clamp(uses, 0, max),
+          recharge: atLevel(d.recharge, k.level) || "long", regain: "", from: key });
+        if (!c.choices[key]) c.choices[key] = { note: "", picked: [] };
+      });
+      // If the player has put these in their own order, keep it and add anything new at the end
+      const place = (f) => { const n = c.features.indexOf(old[f.from]); return n < 0 ? Infinity : n; };
+      const known = mine.map(place).filter((n) => n < Infinity);
+      if (known.some((n, x) => x && n < known[x - 1])) mine.sort((a, b) => (place(a) === place(b) ? 0 : place(a) - place(b)));
+      list.push(...mine);
+    });
+    c.features = list.concat(c.features.filter((f) => f.from.indexOf("class:") !== 0));
+  }
+  // Attunement limit: 3, raised by an artificer's Magic Item abilities
+  const maxAttune = (c) => {
+    const a = classList(c).find((k) => k.name === "Artificer"), l = a ? a.level : 0;
+    return l >= 18 ? 6 : l >= 14 ? 5 : l >= 10 ? 4 : MAX_ATTUNE;
+  };
+  // Run a change, then add any growth in max mana and prowess to what is left (max HP already works this way)
+  function growPools(c, change) {
+    const m = maxMana(c), p = maxProwess(c);
+    change();
+    c.mana.current += Math.max(0, maxMana(c) - m);
+    c.prowess.current += Math.max(0, maxProwess(c) - p);
+  }
+  // Choosing a class also fills in what comes with it. Only the primary class sets hit die, saves and proficiencies.
+  function pickClass(c, i, name) {
+    const k = classObj(c, i), oldName = i < 0 ? c.cls : k.name, od = classDef(oldName), nd = classDef(name);
+    if (i < 0) c.cls = name; else k.name = name;
+    k.sub = "";
+    if (i >= 0) k.hitDie = nd ? nd.hitDie : null;
+    if (i < 0) {
+      if (nd) c.hitDie = nd.hitDie;
+      if (od) od.saves.forEach((a) => { c.saves[a].prof = false; });
+      if (nd) nd.saves.forEach((a) => { c.saves[a].prof = true; });
+      ["armor", "weapons", "tools"].forEach((key) => {
+        const lines = c.profs[key].split("\n").filter((x) => str(x) && !(od && str(x) === od[key]));
+        if (nd && nd[key] && !lines.some((x) => str(x) === nd[key])) lines.unshift(nd[key]);
+        c.profs[key] = lines.join("\n");
+      });
+    }
+    // Unarmored Defense: only when no armor is chosen
+    if (od && od.armorId && c.ac.armor === od.armorId) c.ac.armor = "none";
+    if (nd && nd.armorId && c.ac.armor === "none") c.ac.armor = nd.armorId;
+    if (!nd) return;
+    // Mana and prowess use the ability of the first class that has one
+    const first = (key) => { const x = classList(c).find((q) => classDef(q.name) && classDef(q.name)[key]); return x && x.i === i; };
+    if (nd.mana && first("mana")) c.manaAbility = nd.mana;
+    if (nd.prowess && first("prowess")) c.prowessAbility = nd.prowess;
+    // One Hit Bonus / Save DC set per class
+    let st = (oldName && c.bonusSets.find((x) => x.name === oldName)) || c.bonusSets.find((x) => x.name === (i < 0 ? "Primary" : "Secondary"));
+    if (!st && !c.bonusSets.some((x) => x.name === name)) { st = newBonusSet("s" + uid(), name, nd.hit, nd.dc); c.bonusSets.push(st); }
+    if (st) { st.name = name; st.toHit.ability = nd.hit; st.dc.ability = nd.dc; }
+  }
+  // Change a class level
+  function setLevel(c, i, level) {
+    const k = classObj(c, i), name = i < 0 ? c.cls : k.name, was = k.level;
+    level = clamp(level, 1, 20 - (totalLevel(c) - was));
+    if (level === was) return;
+    growPools(c, () => { k.level = level; });
+  }
+
   // Max mana = level x the MODIFIER (not the score) of the chosen ability. Never below 0.
   // Character Level = the primary class level plus the level of every additional class
   const totalLevel = (c) => c.level + c.classes.reduce((n, k) => n + k.level, 0);
@@ -181,9 +322,9 @@
     return out;
   };
   const classSummary = (c) => {
-    if (!c.classes.length) return c.cls || "no class";
-    return [{ name: c.cls, level: c.level }].concat(c.classes)
-      .map((k) => (str(k.name) || "?") + " " + k.level).join(" / ");
+    const nm = (k) => (str(k.name) || "?") + (str(k.sub) ? " (" + str(k.sub) + ")" : "");
+    if (!c.classes.length) return str(c.cls) ? nm({ name: c.cls, sub: c.sub }) : "no class";
+    return classList(c).map((k) => nm(k) + " " + k.level).join(" / ");
   };
   const maxMana = (c) => Math.max(0, totalLevel(c) * mod(c.abilities[c.manaAbility]));
   // Prowess works exactly like mana (level x ability modifier), for martial characters.
@@ -194,8 +335,9 @@
   function computeMaxHp(c) {
     const con = mod(c.abilities.con);
     const first = Math.max(1, c.hitDie + con);
-    const per = Math.max(1, hpPerLevel(c.hitDie) + con);
-    return Math.max(1, first + (totalLevel(c) - 1) * per + c.hpBonus);
+    const per = (die) => Math.max(1, hpPerLevel(die) + con);
+    return Math.max(1, first + (c.level - 1) * per(c.hitDie) +
+      c.classes.reduce((n, k) => n + k.level * per(k.hitDie || c.hitDie), 0) + c.hpBonus);
   }
 
   // Armor class
@@ -269,6 +411,7 @@
   function syncFeatures(c) {
     const before = JSON.stringify(c.features);
     c.features.forEach((f) => {
+      if (f.from.indexOf("class:") === 0) return; // class abilities follow classes.js instead
       if (!f.from) { // abilities added before links existed: match by name and source
         const m = custom.abilities.filter((a) => a.name === f.name && str(a.source) === str(f.source));
         if (m.length === 1) f.from = m[0].id;
@@ -427,7 +570,10 @@
     c.classes.forEach((k) => {
       k.name = typeof k.name === "string" ? k.name : "";
       k.level = clamp(parseInt(k.level, 10) || 1, 1, 20);
+      k.sub = typeof k.sub === "string" ? k.sub.slice(0, 80) : "";
+      if (!HIT_DICE.includes(k.hitDie)) k.hitDie = null; // null = same as the primary class
     });
+    c.sub = typeof c.sub === "string" ? c.sub.slice(0, 80) : "";
     // Character Level can't go past 20: trim the newest classes first
     let over = totalLevel(c) - 20;
     for (let i = c.classes.length - 1; i >= 0 && over > 0; i--) {
@@ -498,6 +644,17 @@
     PASSIVES.forEach((id) => { c.passive[id] = parseInt(c.passive[id], 10) || 0; });
 
     // Ability uses, item charges, companions
+    c.relations.forEach((x) => {
+      x.name = typeof x.name === "string" ? x.name : "";
+      if (!REL_KINDS.includes(x.kind)) x.kind = REL_KINDS[0];
+      x.value = clamp(Math.round(Number(x.value)) || 0, -100, 100);
+    });
+
+    // Spellbook: spells of level 1 and up that are on the sheet; only those can be prepared
+    c.book = c.book.filter((id, i, l) => { const s = findSpell(id); return c.spells.includes(id) && l.indexOf(id) === i && !(s && s.level === 0); });
+    c.prepared = c.prepared.filter((id, i, l) => c.book.includes(id) && l.indexOf(id) === i);
+
+    syncClassFeatures(c);
     c.features.forEach((f) => clampUses(f, "maxUses", "uses"));
     c.inventory.forEach((it) => clampUses(it, "maxCharges", "charges"));
     c.companions.forEach(normComp);
@@ -523,7 +680,9 @@
       mana: Object.assign({}, d.mana, obj(r.mana)),
       prowess: Object.assign({}, d.prowess, obj(r.prowess))
     });
-    ["spells", "moves", "features", "inventory", "conditions"].forEach((k) => {
+    c.relations = (Array.isArray(r.relations) ? r.relations : []).filter((x) => x && typeof x === "object")
+      .map((x) => ({ name: x.name, kind: x.kind, value: x.value }));
+    ["spells", "book", "prepared", "moves", "features", "inventory", "conditions"].forEach((k) => {
       if (!Array.isArray(c[k])) c[k] = [];
     });
     if (!c.id) c.id = uid();
@@ -581,7 +740,20 @@
 
     c.classes = (Array.isArray(r.classes) ? r.classes : []).map((x) => {
       const k = x && typeof x === "object" ? x : {};
-      return { name: typeof k.name === "string" ? k.name : "", level: k.level };
+      const n = readClassName(k.name);
+      return { name: n.name, level: k.level, sub: str(k.sub) || n.sub, hitDie: k.hitDie };
+    });
+    const main = readClassName(r.cls);
+    c.cls = main.name;
+    c.sub = str(r.sub) || main.sub;
+    c.optional = (Array.isArray(r.optional) ? r.optional : []).filter((x) => typeof x === "string");
+    c.choices = {};
+    Object.keys(obj(r.choices)).forEach((key) => {
+      const k = obj(r.choices[key]);
+      if (key.indexOf("class:") === 0 && key.indexOf(".") < 0) {
+        c.choices[key] = { note: typeof k.note === "string" ? k.note : "",
+          picked: (Array.isArray(k.picked) ? k.picked : []).filter((x) => typeof x === "string") };
+      }
     });
 
     // Notes: older saves had one text box; it becomes "General"
@@ -635,6 +807,14 @@
       c.hp.current = clamp(isNaN(oldCur) ? oldMax : oldCur, 0, oldMax);
       normalize(c);
     }
+    // Wizards from before the spellbook: their spells move into it, with as many prepared as allowed
+    if (!Array.isArray(r.book)) {
+      const lim = spellLimits(c);
+      if (lim.length === 1 && lim[0].book) {
+        c.book = c.spells.filter((id) => { const x = findSpell(id); return !x || x.level > 0; });
+        c.prepared = c.book.slice(0, lim[0].prepared);
+      }
+    }
     return c;
   }
 
@@ -648,12 +828,27 @@
     if (!x || !y) return 0;
     return x.level - y.level || x.name.localeCompare(y.name);
   };
+  // A spell name, tinted by school when "School colors" is on (see theme.js)
+  const schoolName = (s) => `<strong class="sn" data-school="${esc(s.school)}">${esc(s.name)}</strong>`;
+  // The spellbook only counts while the character has wizard levels
+  const wizardLimit = (c) => spellLimits(c).find((x) => x.book) || null;
   const findSpell = (id) => allSpells().find((s) => s.id === id);
   const spellSort = (a, b) => {
     const x = findSpell(a), y = findSpell(b);
     if (!x || !y) return 0;
     return x.level - y.level || x.name.localeCompare(y.name);
   };
+  // Put a new spell or move in by name, or last in its level if the player has put that level in their own order
+  function addInOrder(list, id, find, sort) {
+    const lvl = (x) => (find(x) || { level: -1 }).level;
+    const same = list.filter((x) => lvl(x) === lvl(id));
+    const sorted = same.every((x, n) => !n || sort(same[n - 1], x) <= 0);
+    const next = sorted && same.find((x) => sort(id, x) < 0);
+    if (next) list.splice(list.indexOf(next), 0, id);
+    else list.push(id);
+  }
+  // The dots at the left of a spell, move or ability, used to drag it up or down
+  const grip = (name) => `<button type="button" class="grip" title="Drag to reorder, or press the up and down arrow keys" aria-label="Move ${esc(name)}. Use the up and down arrow keys."></button>`;
   // Text for a spell or move that uses your Hit Bonus or Save DC (blank if neither)
   const useText = (c, x) => {
     const st = bsetOf(c, c.useSet[x.id]), who = c.bonusSets.length > 1 ? " \u00b7 " + st.name : "";
@@ -767,9 +962,15 @@
   let ui = {}; // which panels are collapsed: { panelId: false }
   let currentId = null;
   let view = "list";
-  let flash = "";
+  const openFeats = new Set(); // ability descriptions left open (until the page is closed)
+  const lastUse = {};          // what the last Use of an ability did, for the + (undo) button
+  document.addEventListener("toggle", (e) => {
+    const k = e.target.dataset && e.target.dataset.feat;
+    if (k) { if (e.target.open) openFeats.add(k); else openFeats.delete(k); }
+  }, true);
   let editing = null;     // custom entry being edited: { kind, id }
   let pickedMove = "";    // last move chosen in the "add move" picker
+  let pickedBook = "";    // same, for the spellbook
   let pickedSpell = "";   // last spell chosen in the "add spell" picker
 
   const cur = () => characters.find((c) => c.id === currentId);
@@ -790,67 +991,142 @@
      Rendering
      ============================================================ */
   function render() {
-    if (view === "sheet" && !cur()) view = "list";
-    ["list", "sheet", "custom"].forEach((v) => { $("#view-" + v).hidden = v !== view; });
+    if ((view === "sheet" && !cur()) || (view === "guide" && !g)) view = "list";
+    const bars = readBars();
+    ["list", "sheet", "custom", "guide"].forEach((v) => { $("#view-" + v).hidden = v !== view; });
     document.querySelectorAll("[data-nav]").forEach((b) => {
-      const target = view === "sheet" ? "list" : view;
+      const target = view === "sheet" || view === "guide" ? "list" : view;
       b.classList.toggle("active", b.dataset.nav === target);
     });
     if (view === "list") renderList();
     else if (view === "sheet") renderSheet();
+    else if (view === "guide") renderGuide();
     else renderCustom();
+    slideBars(bars);
     renderRolls();
+    showHelp();
   }
+
+  /* ---------- The Guide: covers each tab with a card that explains it (text in help.js) ---------- */
+  let helpOn = false;
+  function helpCard(key, c) {
+    const h = HELP[key];
+    // Values from the open sheet, e.g. how max HP was worked out
+    const live = (l) => {
+      if (!l || !c) return "";
+      const rows = Array.isArray(l) ? l.map((k) => out(c, k)) : c.bonusSets.map((st) => (str(st.name) || "Set") + ": " + out(c, l + ":" + st.id));
+      return `<div class="helpnow"><b>Right now</b> ${rows.map(esc).join("<br>")}</div>`;
+    };
+    return `<div class="helpcard"><p class="helpabout">${esc(h.about)}</p>${h.parts.map((x) =>
+      `<h4>${esc(x[0])}</h4><p>${esc(x[1])}</p>${live(x[2])}`).join("")}</div>`;
+  }
+  function showHelp() {
+    const b = $("#guideBtn"), bar = $("#helpBar");
+    b.classList.toggle("active", helpOn);
+    b.setAttribute("aria-pressed", helpOn ? "true" : "false");
+    bar.hidden = !helpOn;
+    document.body.classList.toggle("helping", helpOn);
+    if (!helpOn) return;
+    const root = $("#view-" + view), c = view === "sheet" ? cur() : null;
+    root.querySelectorAll(".panel[data-sec], .panel[data-help]").forEach((el) => {
+      const key = el.dataset.help || el.dataset.sec;
+      if (!HELP[key]) return;
+      let body = el.querySelector(":scope > .panel-body");
+      if (!body) { // a plain panel: everything below its heading
+        body = document.createElement("div");
+        [...el.children].slice(1).forEach((x) => body.appendChild(x));
+        el.appendChild(body);
+      }
+      // The tab's own content stays faintly visible behind the card, and can't be used until the Guide is closed
+      const under = document.createElement("div");
+      under.className = "helpunder";
+      under.inert = true;
+      while (body.firstChild) under.appendChild(body.firstChild);
+      body.classList.add("helpbody");
+      body.appendChild(under);
+      body.insertAdjacentHTML("beforeend", helpCard(key, c));
+      if (el.tagName === "DETAILS") el.open = true;
+    });
+  }
+  function toggleHelp(on) {
+    helpOn = on;
+    render(); // closing redraws the tabs, so each goes back to open or closed as it was
+    if (!on) $("#guideBtn").focus({ preventScroll: true });
+  }
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("#guideBtn")) toggleHelp(!helpOn);
+    else if (e.target.closest("#helpClose")) toggleHelp(false);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && helpOn) toggleHelp(false); });
 
   function renderList() {
     const rows = characters
       .map((c) =>
-        `<li class="item"><strong>${esc(c.name)}</strong> &mdash; ${c.race ? esc(c.race) + " " : ""}${esc(classSummary(c))}, Character Level ${totalLevel(c)}
+        `<li class="item charrow"><span><strong>${esc(c.name)}</strong> &mdash; ${c.race ? esc(c.race) + " " : ""}${esc(classSummary(c))}, Character Level ${totalLevel(c)}</span>
          <button data-act="open" data-id="${c.id}">Open</button>
          <button data-act="delete" data-id="${c.id}">Delete</button></li>`)
       .join("");
     $("#view-list").innerHTML = `
-      <div class="panel">
+      <div class="panel" data-help="list">
         <h2>Characters</h2>
-        <p>
-          <button data-act="new">New character</button>
+        <p class="btnrow">
+          <button class="lvlup" data-gact="start">${g ? "Continue guided creation" : "Guided creation"}</button>
+          <button data-act="new">New blank character</button>
           <button data-act="export">Back up all characters</button>
           <button data-act="import">Import backup</button>
         </p>
         ${rows ? `<ul>${rows}</ul>` : "<p>No characters yet. Create one to get started.</p>"}
-        <p class="hint">Characters save automatically in this browser on this device. Use the backup buttons to keep a copy as a file.
-          To back up just one character, open its sheet and use "Save backup of this sheet".</p>
       </div>`;
   }
 
   function renderSheet() {
     const c = cur();
-    const msg = flash;
-    flash = "";
     syncFeatures(c);
 
     const abilOpts = (sel) => ABILS.map((a) =>
       `<option value="${a}"${a === sel ? " selected" : ""}>${a.toUpperCase()}</option>`).join("");
 
+    // One class: pick it from the list, then use Level up. The subclass box appears at the right level.
+    const classRow = (k) => {
+      const cd = classDef(k.name), other = !cd && str(k.name) !== "", room = 20 - (totalLevel(c) - k.level);
+      const who = k.i < 0 ? "Class" : "Additional class " + (k.i + 1), base = k.i < 0 ? "" : "classes." + k.i + ".";
+      const taken = (n) => n !== k.name && classList(c).some((x) => x.name === n);
+      return `<div class="classrow">
+        <div class="row">
+          <select data-classsel="${k.i}" aria-label="${who}">
+            <option value=""${k.name ? "" : " selected"}>Choose a class</option>
+            ${CLASS_NAMES.map((n) => `<option value="${n}"${n === k.name ? " selected" : ""}${taken(n) ? " disabled" : ""}>${n}</option>`).join("")}
+            <option value="*other"${other ? " selected" : ""}>Other (homebrew)</option>
+          </select>
+          <span class="lvlctl">
+            <button data-act="level-down" data-i="${k.i}" aria-label="Lower ${esc(k.name || who)} level"${k.level <= 1 ? " disabled" : ""}>&minus;</button>
+            <label>Level <select data-levelsel="${k.i}" aria-label="${esc(k.name || who)} level">${range(1, room).map((n) =>
+              `<option${n === k.level ? " selected" : ""}>${n}</option>`).join("")}</select></label>
+            <button class="lvlup" data-act="level-up" data-i="${k.i}"${k.level >= room ? " disabled" : ""}>Level up</button>
+          </span>
+          ${k.i >= 0 ? `<button data-act="rm-class" data-i="${k.i}" title="Remove this class" aria-label="Remove ${esc(k.name || who)}">&times;</button>` : ""}
+        </div>
+        ${other ? `<div class="row"><label>Class name <input type="text" data-path="${k.i < 0 ? "cls" : base + "name"}" value="${esc(k.name)}"></label></div>` : ""}
+        ${cd && (k.level >= cd.subLevel || k.sub) ? `<div class="row"><label>${esc(cd.subName)} <input type="text" data-path="${base}sub" value="${esc(k.sub)}" list="subs${k.i}" placeholder="Choose or type"></label>
+          <datalist id="subs${k.i}">${cd.subs.map((n) => `<option value="${esc(n)}">`).join("")}</datalist></div>` : ""}
+        ${cd ? `<details class="classinfo" data-feat="info:${k.name}"${openFeats.has("info:" + k.name) ? " open" : ""}><summary>${k.name} basics</summary>
+          <p class="desc">Hit die: d${cd.hitDie}. Saving throws: ${cd.saves.map((a) => ABIL_NAMES[a]).join(", ")}.
+Skills: ${esc(cd.skills)}. Tick them in the Skills list.
+Starting equipment: ${esc(cd.gear)}.
+To multiclass in or out: ${esc(cd.multi)}.${k.i >= 0 ? "\nAs an extra class, this adds its abilities and hit points. Add any proficiencies your DM allows yourself." : ""}</p></details>` : ""}
+      </div>`;
+    };
+
     /* ---------- Basics (full width, top) ---------- */
     const basics = panel("basics", "Basics", `
       <div class="basics-grid"><div class="basics-main">
-      <div class="row">
+      <div class="fields">
         <label>Name <input type="text" data-path="name" value="${esc(c.name)}"></label>
         <label>Race <input type="text" data-path="race" value="${esc(c.race)}" placeholder="e.g. Half-elf"></label>
       </div>
       <div class="classes">
-        <div class="crow chead"><span>Class</span><span>Level</span><span></span></div>
-        <div class="crow">
-          <input type="text" data-path="cls" value="${esc(c.cls)}" aria-label="Class">
-          <input type="number" min="1" max="20" data-path="level" data-type="number" value="${c.level}" aria-label="Class level">
-          <span></span>
-        </div>
-        ${c.classes.map((k, i) => `<div class="crow">
-          <input type="text" data-path="classes.${i}.name" value="${esc(k.name)}" placeholder="Type any class" aria-label="Additional class ${i + 1}">
-          <input type="number" min="1" max="20" data-path="classes.${i}.level" data-type="number" value="${k.level}" aria-label="Level of additional class ${i + 1}">
-          <button data-act="rm-class" data-i="${i}">Remove</button></div>`).join("")}
-        <p><button data-act="add-class" title="Add another class (for multiclass characters)">Add class</button></p>
+        ${classList(c).map(classRow).join("")}
+        ${totalLevel(c) < 20 ? '<p><button data-act="add-class" title="Add another class (for multiclass characters)">Add another class</button></p>' : ""}
       </div>
       </div>
       <div class="basics-stats">
@@ -866,7 +1142,7 @@
         <td><input type="checkbox" title="Half proficiency" data-path="skills.${s.id}.half"${k.half ? " checked" : ""}></td>
         <td><input type="checkbox" title="Proficient" data-path="skills.${s.id}.prof"${k.prof ? " checked" : ""}></td>
         <td><input type="checkbox" title="Expertise" data-path="skills.${s.id}.exp"${k.exp ? " checked" : ""}></td>
-        <td>${s.name} <small>(${s.abil.toUpperCase()})</small></td>
+        <td class="skname">${s.name} <small>${s.abil.toUpperCase()}</small></td>
         <td class="bonus"><button class="rollnum" data-act="rollskill" data-skill="${s.id}" data-out="skill:${s.id}" title="Click to roll ${s.name}">${fmtMod(skillBonus(c, s))}</button></td>
       </tr>`;
     }).join("");
@@ -875,14 +1151,13 @@
       <table>
         <thead><tr><th title="Half proficiency">&frac12;</th><th title="Proficient">P</th><th title="Expertise">E</th><th>Skill</th><th title="Click a bonus to roll it">Bonus</th></tr></thead>
         <tbody>${skillRows}</tbody>
-      </table>
-      <p class="hint">&frac12; = half proficiency (adds half your proficiency bonus, rounded down). P = proficient (adds your proficiency bonus). E = expertise (adds double). Checking P or E replaces &frac12;.</p>`,
+      </table>`,
       "skills");
 
     const passRows = PASSIVES.map((id) => {
       const s = SKILLS.find((x) => x.id === id);
       return `<tr>
-        <td>Passive ${s.name} <small>(${s.abil.toUpperCase()})</small></td>
+        <td class="skname">${s.name}</td>
         <td class="bonus" data-out="passive:${id}">${passiveScore(c, id)}</td>
         <td><input class="qty" type="number" data-path="passive.${id}" data-type="number" value="${c.passive[id]}" aria-label="Other bonus for passive ${s.name}"></td>
       </tr>`;
@@ -891,8 +1166,7 @@
       <table>
         <thead><tr><th>Score</th><th>Total</th><th title="Other bonus">Other</th></tr></thead>
         <tbody>${passRows}</tbody>
-      </table>
-      <p class="hint">10 + the skill's bonus + Other. Use +5 or -5 in Other for advantage or disadvantage.</p>`, "skills");
+      </table>`, "skills");
 
     const profsP = panel("profs", "Proficiencies", [
       ["armor", "Armor"], ["weapons", "Weapons"], ["tools", "Tools"], ["languages", "Languages"]
@@ -921,7 +1195,7 @@
     ).join("");
     const condP = subtab("conditions",
       `Conditions <small>(active: <span data-out="conds">${esc(out(c, "conds"))}</span>)</small>`,
-      `<div>${condBoxes}</div>`);
+      `<div class="condgrid">${condBoxes}</div>`);
 
     /* ---------- Middle column ---------- */
     // Each ability is shown as its modifier, with arrows to raise or lower it by one (-10 to +10)
@@ -937,8 +1211,7 @@
         </span>
       </div>`;
     }).join("");
-    const abilP = subtab("abilities", "Ability Scores", `<div class="abils">${abilRows}</div>
-      <p class="hint">Use the arrows to change a modifier, from -10 to +10. Click a modifier, saving throw bonus or skill bonus to roll it.</p>`);
+    const abilP = subtab("abilities", "Ability Scores", `<div class="abils">${abilRows}</div>`);
 
     const saveRows = ABILS.map((a) => `<tr>
         <td><input type="checkbox" title="Proficient" data-path="saves.${a}.prof"${c.saves[a].prof ? " checked" : ""}></td>
@@ -950,17 +1223,15 @@
       <table>
         <thead><tr><th title="Proficient">P</th><th>Save</th><th title="Click a bonus to roll it">Bonus</th><th title="Other bonus">Other</th></tr></thead>
         <tbody>${saveRows}</tbody>
-      </table>
-      <p class="hint">Bonus = ability modifier + proficiency bonus (if P is checked) + Other.</p>`, "skills");
+      </table>`, "skills");
 
     const quickP = subtab("quick", "Initiative &amp; Speed", `
-      <div class="boxes">
+      <div class="boxes quick">
         <div class="box">
           <strong>Initiative</strong>
           <button class="initbtn" data-act="rollinit" title="Click to roll initiative"><span class="big" data-out="init">${out(c, "init")}</span><br>Roll</button>
           <label>Other bonus <input class="qty" type="number" data-path="initiative.misc" data-type="number" value="${c.initiative.misc}"></label>
           <label>Set by hand <input class="qty" type="number" data-path="initiative.override" data-type="optnumber" placeholder="auto" value="${c.initiative.override == null ? "" : c.initiative.override}" title="Type a number to set initiative yourself. Leave blank to calculate it."></label>
-          <p class="hint" data-out="initFormula">${esc(out(c, "initFormula"))}</p>
         </div>
         <div class="box">
           <strong>Speed (feet)</strong>
@@ -975,7 +1246,7 @@
     const dmgBlock = (k) => {
       const chips = c.resist[k[0]].map((t, i) =>
         `<span class="chip tag">${esc(t)} <button class="chipx" data-act="rm-dmg" data-kind="${k[0]}" data-i="${i}" aria-label="Remove ${esc(t)}">&times;</button></span>`).join(" ");
-      return `<div class="dmg"><strong>${k[1]}:</strong> ${chips || '<span class="hint">none</span>'}
+      return `<div class="dmg"><div><strong>${k[1]}</strong> ${chips || '<span class="hint">none</span>'}</div>
         <form data-form="dmg" data-kind="${k[0]}"><input type="text" name="type" list="dmgTypes" placeholder="e.g. fire" aria-label="Add to ${k[1]}"><button type="submit">Add</button></form></div>`;
     };
     const healthP = panel("health", "Health", `
@@ -987,23 +1258,20 @@
             </div>
             <div class="hptext" data-out="hpText">${esc(out(c, "hpText"))}</div>
           </div>
-          <div class="row">
+          <div class="hpfields">
             <label>Hit die
               <select data-path="hitDie" data-type="number">${HIT_DICE.map((n) =>
                 `<option value="${n}"${n === c.hitDie ? " selected" : ""}>d${n}</option>`).join("")}</select>
             </label>
             <label>Other max HP <input class="qty" type="number" data-path="hpBonus" data-type="number" value="${c.hpBonus}" title="Extra max HP, e.g. from a feat or item (can be negative)"></label>
-          </div>
-          <div class="row">
             <label>Current <input class="qty" type="number" min="0" data-path="hp.current" data-type="number" value="${c.hp.current}"></label>
             <label>Temp <input class="qty" type="number" min="0" data-path="hp.temp" data-type="number" value="${c.hp.temp}"></label>
           </div>
-          <p class="hint" data-out="hpFormula">${esc(out(c, "hpFormula"))}</p>
-          <div class="row">
-            <input type="number" min="0" id="hpAmt" value="1" aria-label="Amount">
+          <div class="hpact">
+            <input class="qty" type="number" min="0" id="hpAmt" value="1" aria-label="Amount">
             <button data-act="hp-damage">Damage</button>
             <button data-act="hp-heal">Heal</button>
-            <button data-act="hp-temp">Set temp HP</button>
+            <button data-act="hp-temp">Set temp</button>
           </div>
         </div>
         <div>
@@ -1035,7 +1303,6 @@
         <label>Other bonus <input class="qty" type="number" data-path="ac.misc" data-type="number" value="${c.ac.misc}" title="Magic armor, rings, cover, etc."></label>
         <label>Override AC <input class="qty" type="number" min="0" data-path="ac.override" data-type="optnumber" placeholder="auto" value="${c.ac.override == null ? "" : c.ac.override}" title="Type a number to set AC by hand. Leave blank to calculate it."></label>
       </div>
-      <p class="hint" data-out="acFormula">${esc(out(c, "acFormula"))}</p>
       <p class="hint warn" data-out="acNote">${esc(out(c, "acNote"))}</p>`);
 
     const setHtml = (st, i) => `<details class="comp bset" data-sec="bs-${esc(st.id)}"${ui["bs-" + st.id] !== false ? " open" : ""}>
@@ -1049,9 +1316,8 @@
             <strong>Hit Bonus</strong>
             <div class="big" data-out="tohit:${esc(st.id)}">${out(c, "tohit:" + st.id)}</div>
             <label>Ability <select data-path="bonusSets.${i}.toHit.ability">${abilOpts(st.toHit.ability)}</select></label>
-            <label><input type="checkbox" data-path="bonusSets.${i}.toHit.prof"${st.toHit.prof ? " checked" : ""}> Proficient (add proficiency bonus)</label>
+            <label><input type="checkbox" data-path="bonusSets.${i}.toHit.prof"${st.toHit.prof ? " checked" : ""}> Add proficiency bonus</label>
             <label>Other bonus <input class="qty" type="number" data-path="bonusSets.${i}.toHit.misc" data-type="number" value="${st.toHit.misc}"></label>
-            <p class="hint" data-out="tohitFormula:${esc(st.id)}">${esc(out(c, "tohitFormula:" + st.id))}</p>
             <button data-act="rolltohit" data-set="${esc(st.id)}">Roll hit bonus</button>
           </div>
           <div class="box">
@@ -1059,13 +1325,10 @@
             <div class="big" data-out="dc:${esc(st.id)}">${out(c, "dc:" + st.id)}</div>
             <label>Ability <select data-path="bonusSets.${i}.dc.ability">${abilOpts(st.dc.ability)}</select></label>
             <label>Other bonus <input class="qty" type="number" data-path="bonusSets.${i}.dc.misc" data-type="number" value="${st.dc.misc}"></label>
-            <p class="hint" data-out="dcFormula:${esc(st.id)}">${esc(out(c, "dcFormula:" + st.id))}</p>
           </div>
         </div>
       </details>`;
     const combatP = panel("combat", "Hit Bonus &amp; Save DC", `
-      <p class="hint">Each set below has its own Hit Bonus and Save DC, for example one per class if you multiclass.
-        Spells and moves pick which set they use. Open or close a set by clicking its title.</p>
       ${c.bonusSets.map(setHtml).join("")}
       <p><button data-act="add-bset">Add another Hit Bonus &amp; Save DC</button></p>`);
 
@@ -1075,39 +1338,34 @@
           `<option value="${esc(st.id)}"${bsetOf(c, c.useSet[x.id]).id === st.id ? " selected" : ""}>${esc(st.name)}</option>`).join("")}</select> ` : "";
 
     const manaP = subtab("mana", "Mana", `
+      <div class="hpwrap">
+        <div class="hpbar" id="manaBar" role="img" aria-label="Mana"><div class="poolfill manafill" id="manaFill"></div></div>
+        <div class="hptext" data-out="manaText">${esc(out(c, "manaText"))}</div>
+      </div>
       <div class="row">
+        <label>Current <input class="qty" type="number" min="0" data-path="mana.current" data-type="number" value="${c.mana.current}"></label>
         <label>Mana ability <select data-path="manaAbility">${abilOpts(c.manaAbility)}</select></label>
-        <span>Max mana = level &times; modifier: <strong data-out="manaFormula">${esc(out(c, "manaFormula"))}</strong></span>
       </div>
       <div class="row">
-        <label>Current <input type="number" min="0" data-path="mana.current" data-type="number" value="${c.mana.current}"></label>
-        <span>/ <strong data-out="maxMana">${maxMana(c)}</strong></span>
-      </div>
-      <div class="row">
-        <input type="number" min="0" id="manaAmt" value="1" aria-label="Amount">
+        <input class="qty" type="number" min="0" id="manaAmt" value="1" aria-label="Amount">
         <button data-act="mana-spend">Spend</button>
         <button data-act="mana-restore">Restore</button>
-      </div>
-      <p class="hint">Cantrips are free. A spell costs its level in mana; upcasting costs the level you cast it at.
-        Short rest (at the top of the sheet) restores half of max mana (house rule, editable in app.js). Long rest restores all HP and mana.
-        Rests also recharge abilities and items set to recharge on a short rest, long rest or dawn.</p>`);
+      </div>`);
 
     const prowessP = subtab("prowess", "Prowess", `
+      <div class="hpwrap">
+        <div class="hpbar" id="prowessBar" role="img" aria-label="Prowess"><div class="poolfill prowessfill" id="prowessFill"></div></div>
+        <div class="hptext" data-out="prowessText">${esc(out(c, "prowessText"))}</div>
+      </div>
       <div class="row">
+        <label>Current <input class="qty" type="number" min="0" data-path="prowess.current" data-type="number" value="${c.prowess.current}"></label>
         <label>Prowess ability <select data-path="prowessAbility">${abilOpts(c.prowessAbility)}</select></label>
-        <span>Max prowess = level &times; modifier: <strong data-out="prowessFormula">${esc(out(c, "prowessFormula"))}</strong></span>
       </div>
       <div class="row">
-        <label>Current <input type="number" min="0" data-path="prowess.current" data-type="number" value="${c.prowess.current}"></label>
-        <span>/ <strong data-out="maxProwess">${maxProwess(c)}</strong></span>
-      </div>
-      <div class="row">
-        <input type="number" min="0" id="prowessAmt" value="1" aria-label="Amount">
+        <input class="qty" type="number" min="0" id="prowessAmt" value="1" aria-label="Amount">
         <button data-act="prowess-spend">Spend</button>
         <button data-act="prowess-restore">Restore</button>
-      </div>
-      <p class="hint">Prowess is the martial version of mana, for melee and other non-casting characters: spend it on special maneuvers and abilities.
-        Short rest (at the top of the sheet) restores half of max prowess. Long rest restores all of it.</p>`);
+      </div>`);
 
     const useBar = `<p class="stats">${c.bonusSets.map((st) =>
       `<span>${c.bonusSets.length > 1 ? `<b data-out="setName:${esc(st.id)}">${esc(st.name)}</b>: ` : ""}Hit Bonus <b data-out="tohit:${esc(st.id)}">${out(c, "tohit:" + st.id)}</b> &middot; Save DC <b data-out="dc:${esc(st.id)}">${out(c, "dc:" + st.id)}</b></span>`).join(" ")}</p>`;
@@ -1120,7 +1378,7 @@
     });
     const moveItem = ({ i, m }) => {
       if (!m) return `<li class="item">(Missing move) <button data-act="rm-move" data-i="${i}">Remove</button></li>`;
-      return `<li class="item spell">
+      return `<li class="item spell" data-ord="moves" data-i="${i}">${grip(m.name)}
         <div class="spellhead">
           <span><strong>${esc(m.name)}</strong> <small>${esc(m.kind)}</small>
             <span class="tag">${m.level === 0 ? "free" : m.level + " prowess"}</span>
@@ -1148,16 +1406,20 @@
     const movesP = subtab("moves", "Moves", `
       ${useBar}
       ${custom.moves.length
-        ? `<p><select id="addMove"><option value="">(choose a move)</option>${moveOpts}</select> <button data-act="add-move">Add move</button></p>
+        ? `<p class="pick"><select id="addMove"><option value="">(choose a move)</option>${moveOpts}</select> <button data-act="add-move">Add move</button></p>
            <div id="addMovePreview" class="preview"></div>`
         : '<p class="hint">No moves yet. Create some on the Custom Content page.</p>'}
-      ${moveGroupsHtml || (custom.moves.length ? '<p class="hint">No moves on this sheet yet.</p>' : "")}
-      <p class="hint">A move costs at least its level in prowess (Standard Moves are free). Use the Spend box to put more prowess into a move. Moves that use your Hit Bonus have a Roll attack button.</p>`);
+      ${moveGroupsHtml || (custom.moves.length ? '<p class="hint">No moves on this sheet yet.</p>' : "")}`);
 
     // Spells, split by level (each level collapses)
     const groups = {};
+    const wiz = wizardLimit(c), bookList = [];
     c.spells.forEach((id, i) => {
       const s = findSpell(id);
+      if (wiz && c.book.includes(id)) {
+        bookList.push({ i, id, s });
+        if (!c.prepared.includes(id)) return; // not prepared: only shown in the spellbook
+      }
       const lvl = s ? s.level : -1;
       (groups[lvl] = groups[lvl] || []).push({ i, s });
     });
@@ -1168,14 +1430,16 @@
       const lvlSel = s.level === 0 ? "" :
         `<select id="castLvl${i}">${range(s.level, 9)
           .map((l) => `<option value="${l}">Level ${l} (${l} mana)</option>`).join("")}</select>`;
+      const fromBook = wiz && c.book.includes(c.spells[i]);
       const conc = /^concentration/i.test(s.duration || "") ? ' <span class="tag">concentration</span>' : "";
-      return `<li class="item spell">
+      return `<li class="item spell" data-ord="spells" data-i="${i}">${grip(s.name)}
         <div class="spellhead">
-          <span><strong>${esc(s.name)}</strong> <small>${esc(s.school)}</small>
-            <span class="tag">${s.level === 0 ? "free" : s.level + " mana"}</span>${conc}${s.custom ? ' <span class="tag">custom</span>' : ""}
+          <span>${schoolName(s)} <small>${esc(s.school)}</small>
+            ${fromBook ? '<span class="tag">prepared</span> ' : ""}<span class="tag">${s.level === 0 ? "free" : s.level + " mana"}</span>${conc}${s.custom ? ' <span class="tag">custom</span>' : ""}
             <span class="tag" data-out="use:spells:${i}">${esc(useText(c, s))}</span></span>
           <span class="spellbtns">${lvlSel} ${setSel(s)}${s.attack === "hit" ? `<button data-act="roll-attack" data-list="spells" data-i="${i}">Roll attack</button> ` : ""}<button data-act="cast" data-i="${i}">Cast</button>
-            <button data-act="rm-spell" data-i="${i}">Remove</button></span>
+            ${fromBook ? `<button data-act="unprepare" data-i="${i}">Unprepare</button>`
+              : `${wiz && s.level > 0 ? `<button data-act="to-book" data-i="${i}">Move to spellbook</button> ` : ""}<button data-act="rm-spell" data-i="${i}">Remove</button>`}</span>
         </div>
         <div class="stats">${spellStats(s)}</div>
         <details><summary>Description</summary><p class="desc">${esc(s.desc)}</p></details>
@@ -1187,18 +1451,49 @@
         <summary>${title} <small>(${groups[lvl].length})</small></summary>
         <ul>${groups[lvl].map(spellItem).join("")}</ul></details>`;
     }).join("");
-    const spellOpts = range(0, 9).map((lvl) => {
+    const spellPick = (from, picked) => range(from, 9).map((lvl) => {
       const list = allSpells().filter((s) => s.level === lvl).sort((a, b) => a.name.localeCompare(b.name));
       if (!list.length) return "";
       return `<optgroup label="${levelLabel(lvl)}">${list
-        .map((s) => `<option value="${esc(s.id)}"${s.id === pickedSpell ? " selected" : ""}>${esc(s.name)}${s.custom ? " (custom)" : ""}</option>`)
+        .map((s) => `<option class="sn" data-school="${esc(s.school)}" value="${esc(s.id)}"${s.id === picked ? " selected" : ""}>${esc(s.name)}${s.custom ? " (custom)" : ""}</option>`)
         .join("")}</optgroup>`;
     }).join("");
+    const spellOpts = spellPick(0, pickedSpell);
+
+    // Wizards: the spellbook, with a box to tick for each spell prepared today
+    let bookP = "";
+    if (wiz) {
+      const n = c.prepared.length, over = n - wiz.prepared, levels = {};
+      bookList.forEach((x) => { const l = x.s ? x.s.level : -1; (levels[l] = levels[l] || []).push(x); });
+      const bookItem = ({ i, id, s }) => {
+        if (!s) return `<li class="item">(Missing spell) <button data-act="rm-spell" data-i="${i}">Remove</button></li>`;
+        const on = c.prepared.includes(id);
+        return `<li class="item spell${on ? " prepared" : ""}" data-ord="spells" data-i="${i}">${grip(s.name)}
+          <div class="spellhead">
+            <label class="prep"><input type="checkbox" data-prep="${esc(id)}"${on ? " checked" : over >= 0 ? " disabled" : ""} aria-label="Prepare ${esc(s.name)}">
+              <span>${schoolName(s)} <small>${esc(s.school)}</small> <span class="tag">${s.level} mana</span>${/ritual/i.test((s.castingTime || "") + (s.duration || "")) ? ' <span class="tag">ritual</span>' : ""}${s.custom ? ' <span class="tag">custom</span>' : ""}</span></label>
+            <span class="spellbtns"><button data-act="rm-spell" data-i="${i}">Remove</button></span>
+          </div>
+          <details><summary>Description</summary><div class="stats">${spellStats(s)}</div><p class="desc">${esc(s.desc)}</p></details>
+        </li>`;
+      };
+      bookP = subtab("spellbook", `Spellbook <small>(${n} of ${wiz.prepared} prepared)</small>`, `
+        <div class="row"><span class="ptsleft${over > 0 ? " over" : ""}"><strong>${n}</strong> of ${wiz.prepared} prepared</span>
+          <span>${bookList.length} spell${bookList.length === 1 ? "" : "s"} in the book</span>
+          <button data-act="unprepare-all"${n ? "" : " disabled"}>Clear prepared</button></div>
+        ${over > 0 ? `<p class="hint warn">That is ${over} more than you can prepare now. Untick ${over}.</p>` : ""}
+        <p class="pick"><select id="addBook" aria-label="Spell to add to the spellbook"><option value="">(choose a spell)</option>${spellPick(1, pickedBook)}</select> <button data-act="add-book">Add to spellbook</button></p>
+        <div id="addBookPreview" class="preview"></div>
+        ${Object.keys(levels).map(Number).sort((a, b) => a - b).map((l) => `<details class="lvl" data-sec="bk-${l}"${ui["bk-" + l] !== false ? " open" : ""}>
+          <summary>${l < 0 ? "Missing spells" : levelLabel(l)} <small>(${levels[l].filter((x) => c.prepared.includes(x.id)).length} of ${levels[l].length} prepared)</small></summary>
+          <ul>${levels[l].map(bookItem).join("")}</ul></details>`).join("") || '<p class="hint">Your spellbook is empty.</p>'}`);
+    }
     const spellsP = subtab("spells", "Spells", `
+      ${spellCountHtml(c)}
       ${useBar}
-      <p><select id="addSpell"><option value="">(choose a spell)</option>${spellOpts}</select> <button data-act="add-spell">Add spell</button></p>
+      <p class="pick"><select id="addSpell"><option value="">(choose a spell)</option>${spellOpts}</select> <button data-act="add-spell">Add spell</button></p>
       <div id="addSpellPreview" class="preview"></div>
-      ${spellGroups || '<p class="hint">No spells yet.</p>'}`);
+      ${spellGroups || `<p class="hint">${bookList.length ? "Nothing prepared yet. Tick spells in the Spellbook." : "No spells yet."}</p>`}`);
 
     // Mana and spells share one tab, prowess and moves another
     const inspP = panel("inspiration", "Inspiration", `
@@ -1206,33 +1501,72 @@
         <button data-act="insp-dec" aria-label="Remove one inspiration">&minus;</button>
         <input class="qty" type="number" min="0" max="100" data-path="inspiration" data-type="number" value="${c.inspiration}" aria-label="Inspiration points">
         <button data-act="insp-inc" aria-label="Add one inspiration">+</button>
-        <small class="hint">(0 to 100)</small>
       </div>`);
     const scoresP = panel("scores", "Scores, Saves, and Skills", abilP + savesP + skillsP + passP);
     const combatTabP = panel("combat-main", "Combat", acP + quickP);
     const statusP = panel("status", "Conditions, Exhaustion &amp; Death Saves", exhaustP + condP);
-    const magicP = panel("magic", "Magic", manaP + spellsP);
+    const magicP = panel("magic", "Magic", manaP + bookP + spellsP);
     const meleeP = panel("melee", "Melee", prowessP + movesP);
 
-    const featRows = c.features.map((f, i) => `
-      <li class="item feature">
+    // Button that spends mana or prowess. Some abilities let you choose how much.
+    const costBtn = (cost, i, o, level, label) => {
+      const ref = `data-act="spend-cost" data-i="${i}"${o == null ? "" : ` data-o="${o}"`}`, id = "fc" + i + (o == null ? "" : "-" + o);
+      if (cost.n) return `<button ${ref}>${label ? esc(label) + ": " : "Spend "}${cost.n} ${cost.pool}</button>`;
+      const max = atLevel(cost.max, level);
+      return `<label class="spend">${label ? esc(label) + " " : ""}<input class="qty" type="number" id="${id}" min="${cost.min}" max="${max}" value="${cost.min}" aria-label="${cost.pool} to spend"></label>
+        <button ${ref}>Spend ${cost.pool}</button>`;
+    };
+    const featRow = (f, i) => {
+      const cf = classFeat(c, f), d = cf && cf.d, ch = d && c.choices[f.from], key = f.from || "f:" + f.name;
+      const lim = d && d.cast && spellLimits(c).find((x) => x.name === cf.name);
+      const now = d && [atLevel(d.now, cf.level), lim && lim.prepared ? "Spells prepared: " + lim.prepared : "", lim && lim.book ? "Spellbook: at least " + lim.book : ""].filter(Boolean).join(" · "), picks = d && d.options ? atLevel(d.picks, cf.level) : 0;
+      const picked = d && d.options ? d.options.filter((o) => ch.picked.includes(o.name) && (o.level || 0) <= cf.level) : [];
+      const gain = d && d.gain ? gainOf(c, d, cf.level) + " " + d.gain.pool : "";
+      const btns = (f.maxUses > 0 ? `${d && d.amount ? `<input class="qty" type="number" id="fu${i}" min="1" max="${f.maxUses}" value="1" aria-label="Points to use">` : ""}
+            <button data-act="use-feature" data-i="${i}" title="Use up one charge">Use${gain ? " (+" + gain + ")" : ""}</button>
+            <button data-act="undo-feature" data-i="${i}" title="Give back one use (for a misclick)" aria-label="Give back one use of ${esc(f.name)}"${f.uses >= f.maxUses ? " disabled" : ""}>+</button> `
+          : gain ? `<button data-act="use-feature" data-i="${i}">Regain ${gain}</button> ` : "") +
+        (d && d.cost ? costBtn(d.cost, i, null, cf.level, d.costNote ? d.costNote[0].toUpperCase() + d.costNote.slice(1) : "") : "") +
+        (d ? "" : `<button data-act="rm-feature" data-i="${i}">Remove</button>`);
+      return `<li class="item feature" data-ord="features" data-i="${i}">${grip(f.name)}
         <div class="spellhead">
-          <span><strong>${esc(f.name)}</strong>${f.source ? " &mdash; " + esc(f.source) : ""}
+          <span><strong>${esc(f.name)}</strong>${d ? "" : f.source ? " &mdash; " + esc(f.source) : ""}
+            ${d ? `<span class="tag">Level ${d.level}</span>${d.optional ? ' <span class="tag">optional</span>' : ""}` : ""}
             <span class="tag" data-out="featAct:${i}">${esc(out(c, "featAct:" + i))}</span>
             <span class="tag" data-out="featUses:${i}">${esc(out(c, "featUses:" + i))}</span></span>
-          <span class="spellbtns">${f.maxUses > 0 ? `<button data-act="use-feature" data-i="${i}" title="Use up one charge">Use</button>
-            <button data-act="undo-feature" data-i="${i}" title="Give back one use (for a misclick)" aria-label="Give back one use of ${esc(f.name)}"${f.uses >= f.maxUses ? " disabled" : ""}>+</button> ` : ""}
-            <button data-act="rm-feature" data-i="${i}">Remove</button></span>
+          <span class="spellbtns">${btns}</span>
         </div>
-        <details><summary>Description</summary>
-          <p class="desc">${esc(f.desc)}</p>
+        ${now ? `<div class="nowline">${esc(now)}</div>` : ""}
+        ${picks ? `<div class="picked">${picked.map((o) => o.cost ? `<span class="spellbtns">${costBtn(o.cost, i, d.options.indexOf(o), cf.level, o.name)}</span>` : `<span class="tag">${esc(o.name)}</span>`).join(" ")}
+          ${picked.length < picks ? `<span class="hint">Choose ${picks - picked.length}${picked.length ? " more" : ""} under Description.</span>` : ""}</div>` : ""}
+        ${d && d.ask ? `<label class="blk asknote">${esc(d.ask)} <input type="text" data-path="choices.${esc(f.from)}.note" value="${esc(ch.note)}"></label>` : ""}
+        <details data-feat="${esc(key)}"${openFeats.has(key) ? " open" : ""}><summary>Description</summary>
+          <p class="desc">${esc(d ? d.desc : f.desc)}</p>
+          ${picks ? `<div class="optlist">${d.options.filter((o) => (o.level || 0) <= cf.level).map((o) => {
+            const on = picked.includes(o);
+            return `<label class="optrow"><input type="checkbox" data-pick="${esc(f.from)}" value="${esc(o.name)}"${on ? " checked" : picked.length >= picks ? " disabled" : ""}>
+              <span><strong>${esc(o.name)}</strong> <span class="desc">${esc(o.desc)}</span></span></label>`;
+          }).join("")}</div>` : ""}
         </details>
-      </li>`).join("");
+      </li>`;
+    };
+    const rowsWhere = (test) => c.features.map((f, i) => (test(f) ? featRow(f, i) : "")).join("");
+    const classFeats = CLASS_NAMES.length ? classList(c).filter((k, n, all) => classDef(k.name) && all.findIndex((x) => x.name === k.name) === n).map((k) => {
+      const opts = classDef(k.name).features.filter((d) => d.optional && d.level <= k.level), ok = "opt:" + k.name;
+      return subtab("cf-" + k.name.replace(/\W/g, ""), `${k.name} <small>(level ${k.level})</small>`,
+        `<ul>${rowsWhere((f) => f.from.indexOf(featKey(k.name, "")) === 0)}</ul>` +
+        (opts.length ? `<details class="optional" data-feat="${ok}"${openFeats.has(ok) ? " open" : ""}><summary>Optional class abilities</summary>
+          ${opts.map((d) => `<label class="optrow"><input type="checkbox" data-optfeat="${esc(featKey(k.name, d.id))}"${c.optional.includes(featKey(k.name, d.id)) ? " checked" : ""}>
+            <span><strong>${esc(d.name)}</strong> <small>(level ${d.level})</small> <span class="desc">${esc(d.desc)}</span></span></label>`).join("")}</details>` : ""));
+    }).join("") : "";
+    const featRows = rowsWhere((f) => f.from.indexOf("class:") !== 0);
     const featAdd = custom.abilities.length
       ? `<select id="addFeature">${custom.abilities.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("")}</select>
          <button data-act="add-feature">Add ability</button>`
       : `<p class="hint">No custom abilities yet. Create some on the Custom Content page.</p>`;
-    const featP = panel("features", "Abilities &amp; Features", `<p>${featAdd}</p>${featRows ? `<ul>${featRows}</ul>` : ""}`);
+    const featP = panel("features", "Abilities &amp; Features", 
+      (classFeats || '<p class="hint">Choose a class in Basics and its abilities appear here.</p>') +
+      subtab("cf-other", "Other abilities", `<p>${featAdd}</p>${featRows ? `<ul>${featRows}</ul>` : ""}`));
 
     // Inventory: every item has an editable name and description
     const invRows = c.inventory.map((it, i) => {
@@ -1261,7 +1595,7 @@
       </li>`;
     }).join("");
     const itemTplAdd = custom.items.length
-      ? `<p><select id="addItemTpl">${custom.items.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}</select>
+      ? `<p class="pick"><select id="addItemTpl">${custom.items.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}</select>
          <button data-act="add-item-tpl">Add custom item</button></p>`
       : "";
     const invItemsP = subtab("items", "Items", `
@@ -1269,15 +1603,14 @@
       <form data-form="item-blank" class="row">
         <input type="text" name="name" placeholder="Item name" required>
         <label>Qty <input class="qty" type="number" name="qty" min="0" value="1"></label>
-        <input type="text" name="desc" placeholder="Item description (optional)" class="itemname">
+        <input type="text" name="desc" placeholder="Description" aria-label="Description" class="itemname">
         <button type="submit">Add item</button>
       </form>
-      ${invRows ? `<ul>${invRows}</ul>` : '<p class="hint">Inventory is empty.</p>'}
-      <p class="hint">You can rename any item and give it a description. Rarity, charges and attunement can be set when you create an item on the Custom Content page, or changed in an item's details. Only items marked attunable can be attuned, up to ${MAX_ATTUNE} at a time.</p>`);
+      ${invRows ? `<ul>${invRows}</ul>` : '<p class="hint">Inventory is empty.</p>'}`);
 
     const compP = panel("companions", "Familiars &amp; Companions", `
       <p><button data-act="add-comp">Add familiar / companion</button></p>
-      ${c.companions.length ? c.companions.map(compHtml).join("") : '<p class="hint">No companions yet. Add one to build a full stat block for a familiar, pet, mount or hireling.</p>'}`);
+      ${c.companions.length ? c.companions.map(compHtml).join("") : '<p class="hint">No companions yet.</p>'}`);
 
     /* ---------- Right column: notes ---------- */
     const noteP = (key, title) => subtab("notes-" + key, title,
@@ -1297,8 +1630,7 @@
           <button data-act="rm-money" data-i="${i}" title="Remove this currency" aria-label="Remove ${esc(k.name)}">&times;</button></span>
       </div>`).join("");
     const moneyP = subtab("money", "Money", `
-      <div class="row"><label>Change by <input class="qty" type="number" min="0" id="moneyAmt" value="1"></label>
-        <span class="hint">The &minus; and + buttons spend or add this amount.</span></div>
+      <div class="row"><label>Change by <input class="qty" type="number" min="0" id="moneyAmt" value="1"></label></div>
       <details class="lvl" data-sec="money-standard"${ui["money-standard"] !== false ? " open" : ""}>
         <summary>Standard <small>(gold, silver, copper)</small></summary>
         <table><tbody>
@@ -1306,30 +1638,49 @@
           ${coinRow("Silver", c.money.silver, "money.silver", "silver")}
           ${coinRow("Copper", c.money.copper, "money.copper", "copper")}
         </tbody></table>
-        <p class="hint">Worth about <strong data-out="moneyTotal">${out(c, "moneyTotal")}</strong> gold (10 copper = 1 silver, 10 silver = 1 gold; custom currencies not counted).</p>
+        <p class="worth">Worth <strong data-out="moneyTotal">${out(c, "moneyTotal")}</strong> gold</p>
       </details>
       <details class="lvl" data-sec="money-custom"${ui["money-custom"] !== false ? " open" : ""}>
         <summary>Custom <small>(${c.money.custom.length})</small></summary>
         ${customRows || '<p class="hint">No custom currencies yet.</p>'}
         <form data-form="money-custom" class="row">
-          <input type="text" name="name" placeholder="New currency (e.g. Platinum, Gems)" required aria-label="New currency name">
+          <input type="text" name="name" placeholder="New currency" required aria-label="New currency name">
           <button type="submit">Add currency</button>
         </form>
       </details>`);
 
     const invP = panel("inventory",
-      `Inventory &amp; Money &mdash; attuned <span data-out="attuned">${out(c, "attuned")}</span>`, invItemsP + moneyP);
+      `Inventory &amp; Money <small class="titlenote">attuned <span data-out="attuned">${out(c, "attuned")}</span></small>`, invItemsP + moneyP);
+
+    // Reputation: a bar that grows right from the middle when things go well, and left when they go badly
+    const relStep = (i, n) => `<button data-act="rel-step" data-i="${i}" data-n="${n}" aria-label="${n > 0 ? "Raise" : "Lower"} by ${Math.abs(n)}">${n > 0 ? "+" : "&minus;"}${Math.abs(n)}</button>`;
+    const relP = panel("relations", "Reputation &amp; Relationship", `
+      <form data-form="relation" class="row">
+        <input type="text" name="name" placeholder="Name" aria-label="Name of a person, place or organization">
+        <select name="kind" aria-label="Kind">${REL_KINDS.map((k) => `<option>${k}</option>`).join("")}</select>
+        <button type="submit">Add</button>
+      </form>
+      ${c.relations.length ? `<ul class="rels">${c.relations.map((x, i) => `<li class="rel">
+        <div class="relhead"><input type="text" data-path="relations.${i}.name" value="${esc(x.name)}" aria-label="Name">
+          <select data-path="relations.${i}.kind" aria-label="Kind">${REL_KINDS.map((k) => `<option${k === x.kind ? " selected" : ""}>${k}</option>`).join("")}</select>
+          <button data-act="rm-relation" data-i="${i}" title="Remove" aria-label="Remove ${esc(x.name || "this entry")}">&times;</button></div>
+        <div class="relbar" data-rel="${i}" role="img"><span class="relfill"></span></div>
+        <div class="relword" data-out="rel:${i}">${relWord(x.value)}</div>
+        <div class="relctl">${relStep(i, -10)}${relStep(i, -1)}
+          <input class="qty" type="number" min="-100" max="100" data-path="relations.${i}.value" data-type="number" value="${x.value}" aria-label="Relationship, -100 to 100">
+          ${relStep(i, 1)}${relStep(i, 10)}</div>
+      </li>`).join("")}</ul>` : '<p class="hint">No one added yet.</p>'}`);
 
     const notesP = panel("notes", "Notes",
       noteP("general", "General Notes") + noteP("world", "World Notes") + noteP("character", "Character Notes") + noteP("background", "Background"));
 
     const diceP = panel("dice", "Dice Roller", `
-      <form data-form="dice" class="row">
+      <form data-form="dice" class="inline">
         <input type="text" name="expr" value="1d20" aria-label="Dice to roll" placeholder="e.g. 2d6+3">
         <button type="submit">Roll</button>
       </form>
-      <div class="row">${DICE.map((n) => `<button data-act="rolldie" data-die="${n}">d${n}</button>`).join("")}</div>
-      <div class="row">
+      <div class="dicegrid">${DICE.map((n) => `<button data-act="rolldie" data-die="${n}">d${n}</button>`).join("")}</div>
+      <div class="dicegrid two">
         <button data-act="rolladv" title="Roll two d20 and keep the higher">Advantage</button>
         <button data-act="rolldis" title="Roll two d20 and keep the lower">Disadvantage</button>
       </div>
@@ -1338,8 +1689,7 @@
         <div class="row"><strong>Results</strong>
           <button type="button" data-act="clear-rolls" title="Clear the list of previous results">Clear results</button></div>
         <div id="diceResults" aria-live="polite"></div>
-      </div>
-      <p class="hint">Type any mix such as 2d6+3 or 1d8+1d4+2. Add kh or kl to keep the highest or lowest dice (4d6kh3). Results appear in the bar at the top.</p>`);
+      </div>`);
 
     $("#view-sheet").innerHTML = `
       <p class="toolbar">
@@ -1353,19 +1703,17 @@
         <button data-act="collapse-all">Collapse all</button>
         <button data-act="expand-all">Expand all</button>
       </p>
-      <div id="flash" class="flash" role="status"${msg ? "" : " hidden"}>
-        <span id="flashText">${esc(msg)}</span>
-        <button type="button" class="flashx" data-act="dismiss-flash" aria-label="Dismiss this message" title="Dismiss">&times;</button>
-      </div>
       <div class="top-row">${basics}${healthP}</div>
       <div class="sheet-grid">
         <aside class="skills-col">${inspP}${scoresP}${profsP}${statusP}</aside>
         <div class="sheet-main">${combatTabP}${combatP}${magicP}${meleeP}${featP}${compP}</div>
-        <aside class="notes-col">${diceP}${invP}${notesP}</aside>
+        <aside class="notes-col">${diceP}${invP}${relP}${notesP}</aside>
       </div>`;
     arrangePanels();
     renderRolls();
     updateHpBar(c);
+    updatePoolBars(c);
+    updateRelBars(c);
     updateSpellPreview();
     updateMovePreview();
   }
@@ -1407,13 +1755,15 @@
 
   // Shows level, casting time, range, duration and description of the spell chosen in the picker.
   function updateSpellPreview() {
-    const sel = $("#addSpell"), box = $("#addSpellPreview");
-    if (!sel || !box) return;
-    const s = findSpell(sel.value);
-    box.innerHTML = s
-      ? `<strong>${esc(s.name)}</strong> &mdash; ${levelLabel(s.level)} ${esc(s.school)} &middot; ${s.level === 0 ? "free" : s.level + " mana"}
-         <div class="stats">${spellStats(s)}</div>${useLine(s)}<p class="desc">${esc(s.desc)}</p>`
-      : "";
+    ["#addSpell", "#addBook"].forEach((id) => {
+      const sel = $(id), box = $(id + "Preview");
+      if (!sel || !box) return;
+      const s = findSpell(sel.value);
+      box.innerHTML = s
+        ? `${schoolName(s)} &mdash; ${levelLabel(s.level)} ${esc(s.school)} &middot; ${s.level === 0 ? "free" : s.level + " mana"}
+           <div class="stats">${spellStats(s)}</div>${useLine(s)}<p class="desc">${esc(s.desc)}</p>`
+        : "";
+    });
   }
   const useLine = (x) => { const c = cur(), t = c ? useText(c, x) : ""; return t ? `<div class="stats"><b>${esc(t)}</b></div>` : ""; };
 
@@ -1464,7 +1814,7 @@
         ${buttons(se, "spell")}
       </form>
       <ul>${custom.spells.map((s) => li("spells", s,
-        `<strong>${esc(s.name)}</strong> &mdash; ${levelLabel(s.level)}, ${esc(s.school)}${useLabel(s) ? ' <span class="tag">' + useLabel(s) + "</span>" : ""}<div class="stats">${spellStats(s)}</div>`)).join("")}</ul>`,
+        `${schoolName(s)} &mdash; ${levelLabel(s.level)}, ${esc(s.school)}${useLabel(s) ? ' <span class="tag">' + useLabel(s) + "</span>" : ""}<div class="stats">${spellStats(s)}</div>`)).join("")}</ul>`,
       se ? "editing" : "");
 
     // Moves
@@ -1508,7 +1858,6 @@
         <label>Description <textarea name="desc" rows="4">${av("desc")}</textarea></label>
         ${buttons(ae, "ability")}
       </form>
-      <p class="hint">Editing an ability changes the picker. Copies already on a character sheet keep their old text.</p>
       <ul>${custom.abilities.map((a) => li("abilities", a, `<strong>${esc(a.name)}</strong>${a.source ? " &mdash; " + esc(a.source) : ""}${abilityTags(a)}`)).join("")}</ul>`,
       ae ? "editing" : "");
 
@@ -1528,7 +1877,6 @@
         <label>Description <textarea name="desc" rows="3">${iv("desc")}</textarea></label>
         ${buttons(ie, "item")}
       </form>
-      <p class="hint">Editing an item changes the picker. Items already on a character sheet can be edited on that sheet.</p>
       <ul>${custom.items.map((t) => li("items", t, `<strong>${esc(t.name)}</strong>${t.magic ? ' <span class="tag">magic</span>' : ""}${t.attunable ? ' <span class="tag">attunement</span>' : ""}${itemTags(t)}${t.desc ? "<div class=\"stats\">" + esc(t.desc) + "</div>" : ""}`)).join("")}</ul>`,
       ie ? "editing" : "");
 
@@ -1536,10 +1884,8 @@
       ? `<button data-act="back-sheet">&larr; Back to ${esc(cur().name || "character sheet")}</button> ` : "";
     $("#view-custom").innerHTML = `
       <p>${back}<button data-act="back">&larr; All characters</button></p>
-      <div class="panel">
+      <div class="panel" data-help="custom">
         <h2>Custom Content</h2>
-        <p class="hint">Things you add here show up in the spell, ability, and item pickers on every character sheet.
-          Use Edit on any entry to change it. Deleting a custom spell removes it from the picker; characters that already know it will show it as missing.</p>
       </div>
       ${spellP}${moveP}${abilityP}${itemP}`;
   }
@@ -1557,6 +1903,8 @@
       const v = c.money.gold + c.money.silver / 10 + c.money.copper / 100;
       return String(Math.round(v * 100) / 100);
     }
+    if (k === "manaText") return "Mana " + c.mana.current + " / " + maxMana(c);
+    if (k === "prowessText") return "Prowess " + c.prowess.current + " / " + maxProwess(c);
     if (k === "hpText") {
       return "HP " + c.hp.current + " / " + c.hp.max + (c.hp.temp > 0 ? "  (+" + c.hp.temp + " temp)" : "");
     }
@@ -1574,6 +1922,7 @@
       return c.initiative.override != null ? "Manual " + fmtMod(c.initiative.override) + " (calculated: " + base + ")" : base;
     }
     if (k.indexOf("save:") === 0) return fmtMod(saveBonus(c, k.slice(5)));
+    if (k.indexOf("rel:") === 0) { const x = c.relations[+k.slice(4)]; return x ? relWord(x.value) : ""; }
     if (k.indexOf("passive:") === 0) return String(passiveScore(c, k.slice(8)));
     if (k.indexOf("featAct:") === 0) {
       const f = c.features[+k.slice(8)];
@@ -1607,6 +1956,13 @@
     if (k === "hpMax") return String(c.hp.max);
     if (k === "hpFormula") {
       const con = mod(c.abilities.con), per = Math.max(1, hpPerLevel(c.hitDie) + con);
+      if (c.classes.some((k) => k.hitDie && k.hitDie !== c.hitDie)) {
+        return "Level 1: d" + c.hitDie + " max " + fmtMod(con) + " Con = " + Math.max(1, c.hitDie + con) + "; later levels use each class's average + Con: " +
+          classList(c).map((k) => {
+            const die = (k.i >= 0 && c.classes[k.i].hitDie) || c.hitDie, n = k.i < 0 ? k.level - 1 : k.level;
+            return (k.name || "class") + " d" + die + " " + Math.max(1, hpPerLevel(die) + con) + " (×" + n + ")";
+          }).join(", ") + (c.hpBonus ? "; other " + fmtMod(c.hpBonus) : "") + ".";
+      }
       return "Level 1: d" + c.hitDie + " max (" + c.hitDie + ") " + fmtMod(con) + " Con = " + Math.max(1, c.hitDie + con) +
         (totalLevel(c) > 1 ? "; each later level: average " + hpPerLevel(c.hitDie) + " " + fmtMod(con) + " Con = " + per + " (×" + (totalLevel(c) - 1) + ")" : "") +
         (c.hpBonus ? "; other " + fmtMod(c.hpBonus) : "") + ".";
@@ -1648,7 +2004,7 @@
           fmtMod(mod(c.abilities[st.dc.ability])) + (st.dc.misc ? " + other " + fmtMod(st.dc.misc) : "");
       }
     }
-    if (k === "attuned") return attunedCount(c) + "/" + MAX_ATTUNE;
+    if (k === "attuned") return attunedCount(c) + "/" + maxAttune(c);
     if (k === "conds") return CONDITIONS.filter((n) => c.conditions.includes(n)).join(", ") || "none";
     if (k === "exhaustionNote") {
       if (c.exhaustion < 1) return "";
@@ -1690,8 +2046,60 @@
     cur.className = "hpcur " + (ratio > 0.5 ? "hp-ok" : ratio > 0.25 ? "hp-warn" : "hp-low");
     bar.setAttribute("aria-label", out(c, "hpText"));
   }
+  function updatePoolBars(c) {
+    [["mana", maxMana], ["prowess", maxProwess]].forEach(([k, max]) => {
+      const fill = $("#" + k + "Fill"), m = max(c);
+      if (!fill) return;
+      fill.style.width = (m ? Math.min(1, c[k].current / m) * 100 : 0) + "%";
+      fill.parentElement.setAttribute("aria-label", out(c, k + "Text"));
+    });
+  }
+  // Pressing a button redraws the sheet, which would make the bars jump. So note where each bar is just before
+  // the redraw, start the new one there and let it slide to its new place.
+  const BARS = ["hpCur", "hpTemp", "manaFill", "prowessFill"];
+  let barsFor = null; // the character whose bars are on screen
+  function readBars() {
+    const c = view === "sheet" && cur();
+    if (!c || barsFor !== c.id) return null;
+    return BARS.map((id) => {
+      const el = $("#" + id);
+      if (!el) return null;
+      const all = el.parentElement.clientWidth;
+      return { width: all ? (el.getBoundingClientRect().width / all) * 100 + "%" : el.style.width, color: getComputedStyle(el).backgroundColor };
+    });
+  }
+  function slideBars(from) {
+    barsFor = view === "sheet" ? currentId : null;
+    if (!from || view !== "sheet") return;
+    const moves = BARS.map((id, n) => {
+      const el = $("#" + id);
+      if (!el || !from[n]) return null;
+      const to = el.style.width;
+      el.style.transition = "none";
+      el.style.width = from[n].width;
+      el.style.backgroundColor = from[n].color;
+      return { el, to };
+    }).filter(Boolean);
+    if (moves.length) void moves[0].el.offsetWidth; // makes the browser register the starting point
+    moves.forEach((m) => {
+      m.el.style.transition = m.el.style.backgroundColor = "";
+      m.el.style.width = m.to;
+    });
+  }
+  function updateRelBars(c) {
+    document.querySelectorAll("#view-sheet [data-rel]").forEach((el) => {
+      const x = c.relations[+el.dataset.rel], fill = el.firstElementChild;
+      if (!x) return;
+      fill.style.width = Math.abs(x.value) / 2 + "%";
+      fill.style.left = (x.value < 0 ? 50 + x.value / 2 : 50) + "%";
+      fill.className = "relfill " + (x.value <= -50 ? "rel-worst" : x.value < 0 ? "rel-bad" : x.value < 50 ? "rel-good" : "rel-best");
+      el.setAttribute("aria-label", x.value + ", " + relWord(x.value));
+    });
+  }
   function refreshLive(c) {
     updateHpBar(c);
+    updatePoolBars(c);
+    updateRelBars(c);
     document.querySelectorAll("#view-sheet [data-out]").forEach((el) => {
       el.textContent = out(c, el.dataset.out);
     });
@@ -1702,10 +2110,111 @@
     });
   }
 
-  function setFlash(msg) {
-    const f = $("#flash");
-    if (f) { $("#flashText").textContent = msg; f.hidden = !msg; }
-    else flash = msg;
+  /* ---------- Reordering spells, moves and abilities ---------- */
+  const ordRows = (ul) => [...ul.children].filter((x) => x.dataset.ord);
+  // Save the order the rows are now in. A list on screen can be part of a longer one (one spell level, say),
+  // so its rows are dealt back into the same places that part already had.
+  function saveOrder(ul, focusRow) {
+    const c = cur(), rows = ordRows(ul), kind = rows[0].dataset.ord, list = c[kind];
+    if (!["spells", "moves", "features"].includes(kind)) return;
+    const from = rows.map((x) => +x.dataset.i), slots = [...from].sort((a, b) => a - b);
+    if (from.every((n, x) => n === slots[x])) return;
+    const items = from.map((n) => list[n]);
+    slots.forEach((n, x) => { list[n] = items[x]; });
+    const sec = ul.closest("details[data-sec]").dataset.sec, at = rows.indexOf(focusRow);
+    saveChars();
+    render();
+    // Keep the keyboard on the row that moved
+    const now = document.querySelector(`#view-sheet details[data-sec="${sec}"]`), row = now && [...now.querySelectorAll(`[data-ord="${kind}"]`)][at];
+    if (row) row.querySelector(".grip").focus({ preventScroll: true });
+  }
+  // Move a row in the page and let the ones it passed slide into place
+  function shiftRow(ul, change, skip) {
+    const rows = ordRows(ul).filter((x) => x !== skip), was = rows.map((x) => x.getBoundingClientRect().top);
+    change();
+    rows.forEach((x, n) => {
+      const d = was[n] - x.getBoundingClientRect().top;
+      if (!d) return;
+      x.classList.remove("settle");
+      x.style.transform = `translateY(${d}px)`;
+      void x.offsetHeight;
+      x.classList.add("settle");
+      x.style.transform = "";
+    });
+  }
+  let drag = null;
+  document.addEventListener("pointerdown", (e) => {
+    const g0 = e.target.closest && e.target.closest(".grip");
+    if (!g0 || drag || e.button > 0) return;
+    const row = g0.closest("[data-ord]");
+    e.preventDefault();
+    g0.setPointerCapture(e.pointerId);
+    drag = { row, ul: row.parentElement, id: e.pointerId, y: e.clientY, grab: e.clientY - row.getBoundingClientRect().top };
+    row.classList.add("dragging");
+    document.body.classList.add("reordering");
+    const tick = () => {
+      if (!drag) return;
+      // Near the top or bottom of the window, scroll along
+      const edge = drag.y < 70 ? -1 : drag.y > innerHeight - 70 ? 1 : 0;
+      if (edge) { scrollBy(0, edge * 9); dragTo(); }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  function dragTo() {
+    const { row, ul, y, grab } = drag;
+    row.style.transform = "";
+    const top = y - grab, box = row.getBoundingClientRect();
+    const flat = (x) => { const t = new DOMMatrix(getComputedStyle(x).transform).m42, b = x.getBoundingClientRect(); return { top: b.top - t, bottom: b.bottom - t }; };
+    const rows = ordRows(ul), at = rows.indexOf(row);
+    let to = at;
+    while (to > 0 && top < (flat(rows[to - 1]).top + flat(rows[to - 1]).bottom) / 2) to--;
+    if (to === at) while (to < rows.length - 1 && top + box.height > (flat(rows[to + 1]).top + flat(rows[to + 1]).bottom) / 2) to++;
+    if (to !== at) shiftRow(ul, () => ul.insertBefore(row, to < at ? rows[to] : rows[to].nextSibling), row);
+    const lim = ul.getBoundingClientRect(), home = row.getBoundingClientRect().top;
+    row.style.transform = `translateY(${clamp(top, lim.top - 12, lim.bottom - box.height + 12) - home}px)`;
+  }
+  document.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag.y = e.clientY;
+    dragTo();
+  });
+  function dropRow(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { row, ul } = drag;
+    drag = null;
+    row.classList.remove("dragging");
+    row.style.transform = "";
+    document.body.classList.remove("reordering");
+    saveOrder(ul, row);
+  }
+  document.addEventListener("pointerup", dropRow);
+  document.addEventListener("pointercancel", dropRow);
+  document.addEventListener("keydown", (e) => {
+    const g0 = e.target.closest && e.target.closest(".grip");
+    if (!g0 || drag || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    e.preventDefault();
+    const row = g0.closest("[data-ord]"), ul = row.parentElement, rows = ordRows(ul), at = rows.indexOf(row), to = at + (e.key === "ArrowUp" ? -1 : 1);
+    if (!rows[to]) return;
+    ul.insertBefore(row, to < at ? rows[to] : rows[to].nextSibling);
+    saveOrder(ul, row);
+  });
+
+  // When something can't be done, the button that was pressed shakes and says why for a moment
+  function refuse(el, why, detail) {
+    if (el.dataset.refused) return;
+    const text = [...el.childNodes].reverse().find((n) => n.nodeType === 3 && n.nodeValue.trim());
+    const was = text && text.nodeValue, title = el.title;
+    el.dataset.refused = "1";
+    if (text && why) text.nodeValue = " " + why;
+    if (detail) el.title = detail;
+    $("#srNote").textContent = detail || why;
+    setTimeout(() => {
+      delete el.dataset.refused;
+      if (text && why) text.nodeValue = was;
+      el.title = title;
+      $("#srNote").textContent = "";
+    }, 1600);
   }
 
   /* ============================================================
@@ -1713,6 +2222,7 @@
      ============================================================ */
   // Remember which sections are collapsed. "toggle" doesn't bubble, so listen in the capture phase.
   document.addEventListener("toggle", (e) => {
+    if (helpOn) return; // the Guide opens every tab; that is not the player's choice
     const d = e.target;
     if (!d || !d.matches || !d.matches("details[data-sec]")) return;
     if ((ui[d.dataset.sec] !== false) === d.open) return; // nothing changed
@@ -1836,43 +2346,37 @@
         c.hp.temp -= t;
         n -= t;
         c.hp.current = Math.max(0, c.hp.current - n);
-        flash = c.hp.current === 0 ? "You are at 0 HP." : "Damage applied.";
         break;
       }
       case "hp-heal":
         c.hp.current = Math.min(c.hp.max, c.hp.current + amt("#hpAmt"));
-        flash = "Healed.";
         break;
       case "hp-temp":
         c.hp.temp = Math.max(c.hp.temp, amt("#hpAmt"));
-        flash = "Temp HP is now " + c.hp.temp + " (temp HP doesn't stack; the higher value is kept).";
         break;
 
       case "mana-spend": {
         const n = amt("#manaAmt");
-        if (n > c.mana.current) flash = "Not enough mana (need " + n + ", have " + c.mana.current + ").";
-        else { c.mana.current -= n; flash = "Spent " + n + " mana."; }
+        if (n > c.mana.current) return refuse(btn, "Not enough");
+        c.mana.current -= n;
         break;
       }
       case "mana-restore":
         c.mana.current += amt("#manaAmt");
-        flash = "Mana restored.";
         break;
       case "prowess-spend": {
         const n = amt("#prowessAmt");
-        if (n > c.prowess.current) flash = "Not enough prowess (need " + n + ", have " + c.prowess.current + ").";
-        else { c.prowess.current -= n; flash = "Spent " + n + " prowess."; }
+        if (n > c.prowess.current) return refuse(btn, "Not enough");
+        c.prowess.current -= n;
         break;
       }
       case "prowess-restore":
         c.prowess.current += amt("#prowessAmt");
-        flash = "Prowess restored.";
         break;
       case "short-rest": {
         c.mana.current += Math.floor(maxMana(c) / 2);
         c.prowess.current += Math.floor(maxProwess(c) / 2);
-        const got = recoverCharges(c, "short");
-        flash = "Short rest: restored half of max mana and prowess." + (got.length ? " Recharged: " + got.join(", ") + "." : "");
+        recoverCharges(c, "short");
         break;
       }
       case "long-rest": {
@@ -1880,14 +2384,12 @@
         c.prowess.current = maxProwess(c);
         c.hp.current = c.hp.max;
         c.hp.temp = 0;
-        const got = recoverCharges(c, "long");
-        flash = "Long rest: HP, mana and prowess fully restored." + (got.length ? " Recharged: " + got.join(", ") + "." : "");
+        recoverCharges(c, "long");
         break;
       }
 
       case "clear-death":
         c.deathSaves = { success: [false, false, false], fail: [false, false, false] };
-        flash = "Death saves cleared.";
         break;
 
       case "cast": {
@@ -1895,39 +2397,48 @@
         if (!s) break;
         const sel = document.getElementById("castLvl" + i);
         const lvl = s.level === 0 ? 0 : parseInt(sel ? sel.value : s.level, 10);
-        if (lvl > c.mana.current) {
-          flash = "Not enough mana for " + s.name + ": need " + lvl + ", have " + c.mana.current + ".";
-          break;
-        }
+        if (lvl > c.mana.current) return refuse(btn, "Not enough mana");
         c.mana.current -= lvl;
-        flash = lvl === 0
-          ? "Cast " + s.name + " (cantrip, free)."
-          : "Cast " + s.name + (lvl > s.level ? " at level " + lvl : "") + " for " + lvl + " mana. " + c.mana.current + " left.";
         break;
       }
       case "add-spell": {
         const sel = $("#addSpell");
         if (!sel || !sel.value) break;
         pickedSpell = sel.value;
-        if (c.spells.includes(sel.value)) { flash = "That spell is already on the sheet."; break; }
-        c.spells.push(sel.value);
-        c.spells.sort(spellSort);
+        if (c.spells.includes(sel.value)) return refuse(btn, "Already added");
+        addInOrder(c.spells, sel.value, findSpell, spellSort);
         pickedSpell = ""; // back to the blank choice, which also clears the preview
-        flash = "Spell added.";
         break;
       }
       case "rm-spell":
         c.spells.splice(i, 1);
         break;
+      case "add-book": {
+        const id = $("#addBook").value;
+        if (!id) break;
+        pickedBook = id;
+        if (c.book.includes(id)) return refuse(btn, "Already added");
+        if (!c.spells.includes(id)) addInOrder(c.spells, id, findSpell, spellSort);
+        c.book.push(id);
+        pickedBook = "";
+        break;
+      }
+      case "to-book":
+        if (c.spells[i] && !c.book.includes(c.spells[i])) c.book.push(c.spells[i]);
+        break;
+      case "unprepare":
+        c.prepared = c.prepared.filter((id) => id !== c.spells[i]);
+        break;
+      case "unprepare-all":
+        c.prepared = [];
+        break;
 
       case "add-move": {
         const sel = $("#addMove");
         if (!sel || !sel.value) break;
-        if (c.moves.includes(sel.value)) { flash = "That move is already on the sheet."; break; }
-        c.moves.push(sel.value);
-        c.moves.sort(moveSort);
+        if (c.moves.includes(sel.value)) return refuse(btn, "Already added");
+        addInOrder(c.moves, sel.value, findMove, moveSort);
         pickedMove = "";
-        flash = "Move added.";
         break;
       }
       case "rm-move":
@@ -1938,12 +2449,8 @@
         if (!m) break;
         const box = document.getElementById("moveAmt" + i);
         const n = Math.max(m.level, box ? parseInt(box.value, 10) || 0 : m.level); // never less than the move's level
-        if (n > c.prowess.current) {
-          flash = "Not enough prowess for " + m.name + ": need " + n + ", have " + c.prowess.current + ".";
-          break;
-        }
+        if (n > c.prowess.current) return refuse(btn, "Not enough prowess");
         c.prowess.current -= n;
-        flash = n === 0 ? "Used " + m.name + " (free)." : "Used " + m.name + " with " + n + " prowess. " + c.prowess.current + " left.";
         break;
       }
       case "roll-attack": {
@@ -2002,26 +2509,57 @@
       case "use-feature": {
         const f = c.features[i];
         if (!f) break;
-        if (f.uses > 0) { f.uses -= 1; flash = "Used " + f.name + ": " + f.uses + "/" + f.maxUses + " left."; }
-        else flash = f.name + " has no uses left.";
+        const cf = classFeat(c, f), d = cf ? cf.d : {};
+        const n = d.amount ? Math.max(1, amt("#fu" + i)) : 1;
+        const link = d.also && c.features.find((x) => x.from === featKey(cf.name, d.also));
+        if (f.maxUses > 0 && f.uses < n) return refuse(btn, f.uses ? "Only " + f.uses + " left" : "None left");
+        if (link && link.uses < 1) return refuse(btn, "No " + link.name + " left");
+        let got = 0;
+        if (d.gain) {
+          const pool = c[d.gain.pool], max = d.gain.pool === "mana" ? maxMana(c) : maxProwess(c);
+          got = Math.min(gainOf(c, d, cf.level), max - pool.current);
+          if (got <= 0) return refuse(btn, "Already full");
+          pool.current += got;
+        }
+        if (link) link.uses -= 1;
+        if (f.maxUses > 0) f.uses -= n;
+        lastUse[c.id + f.from] = { n, got };
         break;
       }
       case "undo-feature": {
         const f = c.features[i];
-        if (f && f.uses < f.maxUses) { f.uses += 1; flash = "Gave back one use of " + f.name + ": " + f.uses + "/" + f.maxUses + "."; }
+        if (f && f.uses < f.maxUses) {
+          // Undo the last use, including any mana or prowess it gave
+          const cf = classFeat(c, f), d = cf ? cf.d : {}, last = lastUse[c.id + f.from] || { n: 1, got: 0 };
+          const link = d.also && c.features.find((x) => x.from === featKey(cf.name, d.also));
+          const n = Math.min(d.amount ? last.n : 1, f.maxUses - f.uses);
+          f.uses += n;
+          if (link && link.uses < link.maxUses) link.uses += 1;
+          if (d.gain) c[d.gain.pool].current = Math.max(0, c[d.gain.pool].current - last.got);
+          delete lastUse[c.id + f.from];
+        }
+        break;
+      }
+      case "spend-cost": {
+        const f = c.features[i], cf = f && classFeat(c, f);
+        if (!cf) break;
+        const o = btn.dataset.o == null ? null : cf.d.options[+btn.dataset.o], cost = (o || cf.d).cost;
+        const n = cost.n || clamp(amt("#fc" + i + (o ? "-" + btn.dataset.o : "")), cost.min, atLevel(cost.max, cf.level));
+        const pool = c[cost.pool];
+        if (n > pool.current) return refuse(btn, "Not enough " + cost.pool);
+        pool.current -= n;
         break;
       }
       case "use-charge": {
         const it = c.inventory[i];
         if (!it) break;
-        if (it.charges > 0) { it.charges -= 1; flash = "Used a charge of " + it.name + ": " + it.charges + "/" + it.maxCharges + " left."; }
-        else flash = it.name + " has no charges left.";
+        if (it.charges < 1) return refuse(btn, "None left");
+        it.charges -= 1;
         break;
       }
 
       case "add-comp":
         c.companions.push(newCompanion());
-        flash = "Companion added. Fill in its stat block below.";
         break;
       case "rm-comp": {
         const m = c.companions[i];
@@ -2048,10 +2586,8 @@
           m.hp.temp -= t;
           n -= t;
           m.hp.current = Math.max(0, m.hp.current - n);
-          flash = (str(m.name) || "Companion") + (m.hp.current === 0 ? " drops to 0 HP." : " takes damage.");
         } else {
           m.hp.current = Math.min(m.hp.max, m.hp.current + n);
-          flash = (str(m.name) || "Companion") + " is healed.";
         }
         break;
       }
@@ -2071,12 +2607,9 @@
         const a = btn.dataset.abil;
         if (!ABILS.includes(a)) break;
         const m = clamp(mod(c.abilities[a]) + (act === "abil-inc" ? 1 : -1), -10, 10);
-        c.abilities[a] = 10 + 2 * m; // the score that gives exactly this modifier
+        growPools(c, () => { c.abilities[a] = 10 + 2 * m; }); // the score that gives exactly this modifier
         break;
       }
-      case "dismiss-flash":
-        setFlash("");
-        return;
       case "clear-rolls":
         rollLog.length = 0;
         renderRolls();
@@ -2108,7 +2641,7 @@
         if (!target) break;
         const n = amt("#moneyAmt");
         if (act === "money-add") target[field] += n;
-        else if (n > target[field]) flash = "Not enough: you only have " + target[field] + ".";
+        else if (n > target[field]) return refuse(btn, "", "You only have " + target[field]);
         else target[field] -= n;
         break;
       }
@@ -2126,15 +2659,36 @@
       case "rolldis":
         doRoll("2d20kl1", "Disadvantage");
         return;
-      case "add-class":
-        c.classes.push({ name: "", level: 1 });
+      case "rel-step": {
+        const x = c.relations[i];
+        if (!x) return;
+        x.value += +btn.dataset.n;
+        normalize(c);
+        saveChars();
+        refreshLive(c); // no redraw, so the bar slides and the button keeps its place
+        return;
+      }
+      case "rm-relation": {
+        const x = c.relations[i];
+        if (x && confirm("Remove " + (str(x.name) || "this entry") + "?")) c.relations.splice(i, 1);
         break;
-      case "rm-class":
-        c.classes.splice(i, 1);
+      }
+      case "add-class":
+        if (totalLevel(c) < 20) growPools(c, () => c.classes.push({ name: "", level: 1, sub: "", hitDie: null }));
+        break;
+      case "rm-class": {
+        const k = c.classes[i];
+        if (k && (!k.name || confirm("Remove " + k.name + " and its abilities?"))) c.classes.splice(i, 1);
+        break;
+      }
+      case "level-up":
+        setLevel(c, i, classObj(c, i).level + 1);
+        break;
+      case "level-down":
+        setLevel(c, i, classObj(c, i).level - 1);
         break;
       case "add-bset":
         c.bonusSets.push(newBonusSet("s" + uid(), "Class " + (c.bonusSets.length + 1), "str", "int"));
-        flash = "Added another Hit Bonus & Save DC set.";
         break;
       case "rm-bset": {
         const st = c.bonusSets[i];
@@ -2168,6 +2722,7 @@
       updateMovePreview();
       return;
     }
+    if (t.id === "addBook") { pickedBook = t.value; updateSpellPreview(); return; }
     if (t.id === "addSpell") {
       pickedSpell = t.value;
       updateSpellPreview();
@@ -2186,6 +2741,37 @@
       return;
     }
 
+    if (t.dataset.prep) {
+      c.prepared = c.prepared.filter((id) => id !== t.dataset.prep);
+      if (t.checked && c.prepared.length < wizardLimit(c).prepared) c.prepared.push(t.dataset.prep);
+      normalize(c);
+      saveChars();
+      render();
+      const again = [...document.querySelectorAll("[data-prep]")].find((x) => x.dataset.prep === t.dataset.prep);
+      if (again) again.focus({ preventScroll: true });
+      return;
+    }
+    // Class picker, level list, choices inside an ability, optional abilities
+    if (t.dataset.classsel || t.dataset.levelsel || t.dataset.pick || t.dataset.optfeat) {
+      if (t.dataset.classsel) {
+        const i = +t.dataset.classsel, was = i < 0 ? c.cls : c.classes[i].name, name = t.value === "*other" ? "Homebrew class" : t.value;
+        if (classDef(was) && !confirm("Change " + was + " to " + (name || "no class") + "? Its abilities will be replaced.")) { render(); return; }
+        growPools(c, () => pickClass(c, i, name));
+      } else if (t.dataset.levelsel) setLevel(c, +t.dataset.levelsel, +t.value);
+      else if (t.dataset.pick) {
+        const ch = c.choices[t.dataset.pick];
+        ch.picked = ch.picked.filter((x) => x !== t.value);
+        if (t.checked) ch.picked.push(t.value);
+      } else {
+        c.optional = c.optional.filter((x) => x !== t.dataset.optfeat);
+        if (t.checked) c.optional.push(t.dataset.optfeat);
+      }
+      normalize(c);
+      saveChars();
+      render();
+      return;
+    }
+
     const path = t.dataset.path;
     if (!path) return;
 
@@ -2201,13 +2787,13 @@
     if (/^inventory\.\d+\.attuned$/.test(path) && v) {
       const item = c.inventory[parseInt(path.split(".")[1], 10)];
       if (!item.attunable) {
-        setFlash(item.name + " does not require attunement.");
         refreshLive(c);
+        refuse(t.parentElement, "Not attunable");
         return;
       }
-      if (attunedCount(c) >= MAX_ATTUNE) {
-        setFlash("You can only be attuned to " + MAX_ATTUNE + " items at once.");
+      if (attunedCount(c) >= maxAttune(c)) {
         refreshLive(c);
+        refuse(t.parentElement, "Limit is " + maxAttune(c));
         return;
       }
     }
@@ -2240,6 +2826,8 @@
     refreshLive(c);
     // Set names also appear in the spell and move pickers, so redraw when one is renamed
     if (/^bonusSets\.\d+\.name$/.test(path)) render();
+    // A typed homebrew name can match a class, or be blank: both change what the sheet shows
+    if (path === "cls" || /^classes\.\d+\.name$/.test(path)) render();
   });
 
   document.addEventListener("submit", (e) => {
@@ -2256,6 +2844,15 @@
       return;
     }
 
+    if (f.dataset.form === "relation") {
+      const c = cur(), name = str(f.elements.name.value);
+      if (!c || !name) return;
+      c.relations.push({ name, kind: f.elements.kind.value, value: 0 });
+      normalize(c);
+      saveChars();
+      render();
+      return;
+    }
     if (f.dataset.form === "money-custom") {
       const c = cur(), nm = str(d.get("name"));
       if (c && nm) { c.money.custom.push({ name: nm, amount: 0 }); normalize(c); saveChars(); }
@@ -2381,7 +2978,6 @@
       app: "offline-character-sheets", version: 1, characters: [c],
       custom: { spells: custom.spells.filter((s) => c.spells.includes(s.id)), moves: custom.moves.filter((m) => c.moves.includes(m.id)), abilities: [], items: [] }
     });
-    setFlash("Saved a backup file for " + c.name + ".");
   }
 
   function importFile(file) {
@@ -2416,11 +3012,533 @@
   }
 
   /* ============================================================
+     Spells known and prepared
+     ============================================================ */
+  // One entry per spellcasting class: { name, top, cantrips, spells, prepared, book }
+  function spellLimits(c) {
+    const out = [];
+    classList(c).forEach((k) => {
+      if (!classDef(k.name) || out.some((x) => x.name === k.name)) return;
+      const d = featuresAt(c, k.name, k.level).find((x) => x.cast);
+      if (!d) return;
+      const p = d.cast.prep, half = p && p.indexOf("/2") > 0;
+      const prepared = p ? Math.max(1, mod(c.abilities[p.slice(0, 3)]) + (half ? Math.floor(k.level / 2) : k.level)) : 0;
+      const book = d.cast.book ? 6 + 2 * (k.level - 1) : 0;
+      out.push({ name: k.name, top: atLevel(d.cast.top, k.level), cantrips: d.cast.cantrips ? atLevel(d.cast.cantrips, k.level) : 0,
+        prepared, book, spells: book || prepared || atLevel(d.cast.known, k.level) });
+    });
+    return out;
+  }
+  const limitText = (x) => [
+    x.cantrips ? x.cantrips + " cantrips" : "",
+    x.book ? "at least " + x.book + " spells in your spellbook" : "",
+    x.prepared ? "prepare up to " + x.prepared + " spell" + (x.prepared === 1 ? "" : "s") : x.spells + " spells known",
+    "up to spell level " + x.top
+  ].filter(Boolean).join(", ");
+  // Line above the spell list on the sheet
+  function spellCountHtml(c) {
+    const lim = spellLimits(c);
+    if (!lim.length) return "";
+    const wiz = wizardLimit(c);
+    const lv = c.spells.map(findSpell).filter(Boolean).map((s) => s.level), can = lv.filter((l) => l === 0).length;
+    return `<div class="spellcount">${lim.map((x) => `<div><strong>${esc(x.name)}:</strong> ${esc(limitText(x))}</div>`).join("")}
+      <div class="hint">On this sheet now: ${can} cantrip${can === 1 ? "" : "s"} and ${lv.length - can} other spell${lv.length - can === 1 ? "" : "s"}${wiz ? ", " + c.book.length + " of them in the spellbook" : ""}</div></div>`;
+  }
+
+  /* ============================================================
+     Guided creation: a draft (g) is filled in step by step, then turned into a character
+     ============================================================ */
+  const KEY_GUIDE = "dndlite.guide";
+  const ABIL_POINTS = 12;                     // points to put into ability modifiers
+  const RACE_UPS = 2;                         // every race: +1 to this many modifiers, your choice
+  const SUGGESTED = [4, 3, 3, 2, 1, -1];      // a 12-point spread, best ability first
+  const MOD_MIN = -10, MOD_MAX = 10;          // same limits as the sheet
+  const STEP_NAMES = { race: "Name & race", cls: "Class", scores: "Ability scores", skills: "Background & skills", choices: "Class choices",
+    spells: "Spells", gear: "Equipment", review: "Review" };
+  let g = null;
+  const saveGuide = () => { if (g) save(KEY_GUIDE, g); else localStorage.removeItem(KEY_GUIDE); };
+  const byAbil = (v) => Object.fromEntries(ABILS.map((a) => [a, v]));
+  const newGuide = () => ({ step: "race", name: "", race: "", raceName: "", raceChoice: "", raceUp: [], cls: "", clsName: "", level: 1, sub: "",
+    pts: byAbil(0),
+    background: "", skills: { cls: [], race: [], bg: [] }, expertise: [], choices: {}, optional: [], spells: {}, gear: {}, gearText: {}, extra: "", story: "" });
+  function loadGuide() {
+    const r = load(KEY_GUIDE, null), d = newGuide();
+    if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+    Object.keys(d).forEach((k) => { if (r[k] != null && (d[k] === null || typeof r[k] === typeof d[k]) && Array.isArray(r[k]) === (Array.isArray(d[k]) || (d[k] === null && Array.isArray(r[k])))) d[k] = r[k]; });
+    return STEP_NAMES[d.step] ? d : null;
+  }
+  const guideRace = () => RACES[g.race] || null;
+  const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : null);
+
+  // Scores: which abilities a class wants most, best first
+  function abilityOrder() {
+    const cd = classDef(g.cls);
+    return (cd ? [cd.mana && !cd.prowess ? cd.mana : cd.hit, cd.mana, cd.dc] : []).concat(["con", "dex", "wis", "str", "int", "cha"])
+      .filter((a, i, l) => a && l.indexOf(a) === i);
+  }
+  function suggestScores() {
+    abilityOrder().forEach((a, i) => { g.pts[a] = SUGGESTED[i]; });
+  }
+  const finalMod = (a) => clamp(g.pts[a] + (g.raceUp.includes(a) ? 1 : 0), MOD_MIN, MOD_MAX);
+  // Lowering a modifier below 0 hands its point back. Each Ability Score Improvement adds one more point.
+  const pointsLeft = () => ABIL_POINTS + asiCount() - ABILS.reduce((n, a) => n + g.pts[a], 0);
+  // Ability Score Improvements a class has had by this level
+  const asiCount = () => {
+    const d = classDef(g.cls) && CLASSES[g.cls].features.find((x) => x.id === "asi");
+    return d ? Object.keys(d.now).filter((l) => +l <= g.level).length : 0;
+  };
+
+  // Skill choices: fixed ones from the race, then race, class and background picks
+  const skillId = (name) => (SKILLS.find((s) => s.name === name) || {}).id;
+  function skillGroups() {
+    const cd = classDef(g.cls), r = guideRace() || {}, any = SKILLS.map((s) => s.name), out = [];
+    if (r.skillPicks) out.push({ key: "race", title: g.race + " skills", n: r.skillPicks, list: any });
+    if (cd) out.push({ key: "cls", title: g.cls + " skills", n: cd.skillPicks, list: cd.skillList });
+    out.push({ key: "bg", title: "Background skills", n: 2, list: any });
+    return out;
+  }
+  const fixedSkills = () => (guideRace() || {}).skills || [];
+  const chosenSkills = () => fixedSkills().concat(skillGroups().reduce((l, x) => l.concat(g.skills[x.key] || []), []));
+
+  // Spell choices. Each group: { key, title, n, list (spells), note }
+  function spellGroups(c) {
+    // Any spell from any class can go in any list, custom ones included. Only the number of picks follows the class.
+    const out = [], every = allSpells(), key = (id) => c.choices[featKey(g.cls, id)] || { picked: [] };
+    const cantrips = every.filter((s) => s.level === 0);
+    const x = spellLimits(c)[0];
+    if (x) {
+      if (x.cantrips) out.push({ key: "cantrips", title: x.name + " cantrips", n: x.cantrips, list: cantrips, note: "Cantrips are free to cast." });
+      out.push({ key: "spells", title: x.name + " spells", n: x.spells, list: every.filter((s) => s.level > 0), top: x.top,
+        note: x.book ? "These go in your spellbook. On the sheet, you then tick up to " + x.prepared + " of them to prepare for the day." :
+          x.prepared ? "The spells you have prepared today. You can change them after a long rest." : "The spells you know. You can swap one each time you gain a level." });
+      [[11, 6], [13, 7], [15, 8], [17, 9]].forEach((m) => {
+        if (g.cls === "Warlock" && g.level >= m[0]) out.push({ key: "arcanum" + m[1], title: "Mystic Arcanum (level " + m[1] + ")", n: 1, list: every.filter((s) => s.level === m[1]), note: "Cast once per long rest without mana." });
+      });
+    }
+    const extra = (k, title, n) => out.push({ key: k, title, n, list: cantrips, note: "These are extra." });
+    if (key("pact-boon").picked.includes("Pact of the Tome")) extra("tome", "Pact of the Tome cantrips", 3);
+    if (key("fighting-style").picked.includes("Blessed Warrior")) extra("blessed", "Blessed Warrior cantrips", 2);
+    if (key("fighting-style").picked.includes("Druidic Warrior")) extra("druidic", "Druidic Warrior cantrips", 2);
+    const r = guideRace();
+    if (r && r.cantrip) extra("racial", g.race + " cantrip", 1);
+    return out;
+  }
+
+  const gearNeedsName = (t) => /\b(any|weapons?)\b/i.test(t) && !/if proficient/.test(t);
+  const ARMOR_WORDS = [[/^chain mail/i, "chainMail"], [/^scale mail/i, "scale"], [/^studded leather/i, "studded"], [/^leather armor/i, "leather"]];
+
+  // Turn the draft into a character. Used for the preview, the choices on offer and the final result.
+  function buildGuide() {
+    const c = newCharacter(), r = guideRace(), cd = classDef(g.cls);
+    c.name = str(g.name) || "New Character";
+    c.race = g.race === "*other" ? str(g.raceName) : g.race + (r && g.raceChoice ? " (" + g.raceChoice + ")" : "");
+    ABILS.forEach((a) => { c.abilities[a] = 10 + 2 * finalMod(a); });
+    if (cd) pickClass(c, -1, g.cls); else c.cls = str(g.clsName);
+    c.level = clamp(g.level, 1, 20);
+    c.sub = cd && c.level < cd.subLevel ? "" : str(g.sub);
+    c.optional = g.optional.filter((x) => x.indexOf(featKey(g.cls, "")) === 0);
+    Object.keys(g.choices).forEach((k) => {
+      if (k.indexOf(featKey(g.cls, "")) === 0) c.choices[k] = { note: str(g.choices[k].note), picked: (g.choices[k].picked || []).slice() };
+    });
+
+    // Skills
+    skillGroups().forEach((x) => { g.skills[x.key] = (g.skills[x.key] || []).filter((n) => x.list.includes(n) && !fixedSkills().includes(n)).slice(0, x.n); });
+    const profs = chosenSkills();
+    profs.forEach((n) => { c.skills[skillId(n)].prof = true; });
+    normalize(c);
+    const ex = classFeat(c, { from: featKey(g.cls, "expertise") });
+    if (ex && ex.level >= ex.d.level) {
+      g.expertise = g.expertise.filter((n) => profs.includes(n)).slice(0, expertiseCount());
+      g.expertise.forEach((n) => { c.skills[skillId(n)].exp = true; });
+      c.choices[featKey(g.cls, "expertise")].note = g.expertise.join(", ");
+    }
+    if (g.cls === "Bard" && c.level >= 2) SKILLS.forEach((s) => { if (!c.skills[s.id].prof) c.skills[s.id].half = true; });
+    if (g.cls === "Monk" && c.level >= 14) ABILS.forEach((a) => { c.saves[a].prof = true; });
+    if (g.cls === "Rogue" && c.level >= 15) c.saves.wis.prof = true;
+
+    // Race
+    if (r) {
+      c.speeds.walk = r.speed;
+      c.profs.languages = r.languages;
+      ["weapons", "tools"].forEach((k) => { if (r[k]) c.profs[k] = [c.profs[k], r[k]].filter(Boolean).join("\n"); });
+      c.resist.resistance = (r.resist || []).slice();
+      const pick = r.choice && own(r.choice.options, g.raceChoice), info = pick ? pick.split("|") : null;
+      if (info) c.resist.resistance.push(info[0]);
+      if (r.hpPerLevel) c.hpBonus = r.hpPerLevel * c.level;
+      r.traits.forEach((t) => {
+        const once = t[0] === r.breath ? "short" : t[0] === r.once ? "long" : "";
+        c.features.push(fixFeature({ name: t[0], source: g.race, activation: t[0] === r.breath ? "action" : "",
+          desc: (info && (t[0] === r.breath || /Ancestry|Resistance/.test(t[0])) ? g.raceChoice + " dragon: " + info[0] + " damage, " + info[1] + ".\n" : "") + t[1],
+          maxUses: once ? 1 : 0, uses: once ? 1 : 0, recharge: once || "long" }));
+      });
+    }
+
+    // Spells: keep only what is still allowed, then collect them without repeats
+    const ids = ((r && r.spells) || []).map((n) => "b:" + n);
+    const groups = spellGroups(c), taken = {};
+    groups.forEach((x) => {
+      g.spells[x.key] = (g.spells[x.key] || []).filter((id) => !taken[id] && x.list.some((s) => s.id === id)).slice(0, x.n);
+      g.spells[x.key].forEach((id) => { taken[id] = true; if (!ids.includes(id)) ids.push(id); });
+      if (x.key.indexOf("arcanum") === 0) {
+        const s = findSpell(g.spells[x.key][0]), k = featKey("Warlock", "mystic-arcanum-" + x.key.slice(7));
+        if (s && c.choices[k]) c.choices[k].note = s.name;
+      }
+    });
+    c.spells = ids;
+    if (g.cls === "Wizard") c.book = (g.spells.spells || []).slice(); // prepared ones are ticked on the sheet
+
+    // Equipment: chosen gear goes in the inventory, armor and shield are put on
+    const add = (t) => {
+      const name = str(t);
+      if (name) c.inventory.push(fixItem({ name: name[0].toUpperCase() + name.slice(1), qty: 1 }));
+    };
+    (cd ? cd.kit : []).forEach((opts, i) => {
+      const t = opts.length === 1 ? opts[0] : opts[own(g.gear, g.cls + i)];
+      if (!t) return;
+      const typed = str(g.gearText[g.cls + i]);
+      t.split(" + ").forEach((part) => {
+        const clean = part.replace(/ \(if proficient\)/, "");
+        const armor = ARMOR_WORDS.find((x) => x[0].test(clean));
+        if (armor) c.ac.armor = armor[1];
+        if (/shield/i.test(clean)) c.ac.shield = true;
+        if (typed && gearNeedsName(part)) typed.split(",").forEach(add); else add(clean);
+      });
+    });
+    g.extra.split("\n").forEach(add);
+
+    c.notes.background = [str(g.background) && "Background: " + str(g.background), str(g.story)].filter(Boolean).join("\n\n");
+    normalize(c);
+    c.hp.current = c.hp.max;
+    c.mana.current = maxMana(c);
+    c.prowess.current = maxProwess(c);
+    return c;
+  }
+  const expertiseCount = () => {
+    const d = classDef(g.cls) && CLASSES[g.cls].features.find((x) => x.id === "expertise"), t = d && atLevel(d.now, g.level);
+    return t ? +t.match(/\d+/)[0] : 0;
+  };
+  // Abilities that need a decision (expertise and score improvements have their own place)
+  const choiceFeats = (c) => (classDef(g.cls) ? featuresAt(c, g.cls, g.level) : [])
+    .filter((d) => (d.options || d.ask) && !/^(expertise|asi)$/.test(d.id) && d.id.indexOf("mystic-arcanum") !== 0);
+  const optionalFeats = () => (classDef(g.cls) ? CLASSES[g.cls].features.filter((d) => d.optional && d.level <= g.level) : []);
+  function guideSteps(c) {
+    return Object.keys(STEP_NAMES).filter((s) => {
+      if (s === "choices") return choiceFeats(c).length || expertiseCount() || optionalFeats().length;
+      if (s === "spells") return spellGroups(c).length;
+      return true;
+    });
+  }
+
+  // What is still open. Nothing here stops you: it is listed on the review step.
+  function guideTodo(c) {
+    const t = [], left = (n, what, step) => { if (n > 0) t.push([step, n + " " + what + (n === 1 ? "" : "s") + " still to choose"]); };
+    if (!str(g.name)) t.push(["race", "No name yet"]);
+    if (!g.race || (g.race === "*other" && !str(g.raceName))) t.push(["race", "No race chosen"]);
+    const r = guideRace(), cd = classDef(g.cls);
+    if (r && r.choice && !g.raceChoice) t.push(["race", r.choice.label + " not chosen"]);
+    if (cd && g.level >= cd.subLevel && !str(g.sub)) t.push(["cls", cd.subName + " not chosen"]);
+    left(pointsLeft(), "ability point", "scores");
+    if (pointsLeft() < 0) t.push(["scores", -pointsLeft() + " ability point(s) too many spent"]);
+    if (g.raceUp.length < RACE_UPS) t.push(["scores", "Race bonus: " + (RACE_UPS - g.raceUp.length) + " still to choose"]);
+    skillGroups().forEach((x) => left(x.n - g.skills[x.key].length, x.title.replace(/s$/, ""), "skills"));
+    left(Math.min(expertiseCount(), chosenSkills().length) - g.expertise.length, "Expertise skill", "choices");
+    choiceFeats(c).forEach((d) => {
+      if (d.options) left(atLevel(d.picks, g.level) - c.choices[featKey(g.cls, d.id)].picked.length, d.name + " option", "choices");
+    });
+    spellGroups(c).forEach((x) => left(Math.min(x.n, x.list.length) - g.spells[x.key].length, x.title.replace(/s$/, ""), "spells"));
+    if (cd) left(cd.kit.filter((o, i) => o.length > 1 && own(g.gear, g.cls + i) == null).length, "equipment choice", "gear");
+    return t;
+  }
+
+  /* ---------- Drawing the steps ---------- */
+  const gOpts = (pairs, sel) => pairs.map((p) => `<option value="${esc(p[0])}"${String(p[0]) === String(sel) ? " selected" : ""}>${esc(p[1])}</option>`).join("");
+  const gNum = (path, v, lo, hi, label) => `<input class="qty" type="number" min="${lo}" max="${hi}" data-g="${path}" value="${v}" aria-label="${label}">`;
+  // A list to tick up to n things from. excl: names that can't be ticked in two lists with the same tag
+  const tickGroup = (path, n, title, note, excl, body, count) => `<section class="gpick" data-gmax="${n}" data-excl="${excl}" data-gl="${esc(path)}">
+      <h3>${esc(title)} <small class="gcount" data-gcount>${count} of ${n}</small></h3>${note ? `<p class="hint">${esc(note)}</p>` : ""}${body}</section>`;
+  const tick = (value, on, label) => `<label class="chk"><input type="checkbox" data-tick value="${esc(value)}"${on ? " checked" : ""}> ${label}</label>`;
+
+  // Spells to choose from: a collapsible tab for each level, with a sub-tab for each school inside.
+  // The lowest level starts open. What you open or close is remembered until the page is closed.
+  const treeOpen = {};
+  function guideSpellTree(x) {
+    const uniq = (l) => l.filter((v, i) => l.indexOf(v) === i), sel = g.spells[x.key];
+    const levels = uniq(x.list.map((s) => s.level)).sort((a, b) => a - b);
+    const box = (cls, key, open, title, body) => `<details class="lvl ${cls}" data-tree="${esc(key)}"${(key in treeOpen ? treeOpen[key] : open) ? " open" : ""}>
+        <summary>${title} <small>(<span data-treen></span>)</small> <small class="gcount" data-treesel></small></summary>${body}</details>`;
+    return levels.map((l, n) => {
+      const here = x.list.filter((s) => s.level === l), schools = uniq(here.map((s) => s.school))
+        .sort((a, b) => (SCHOOLS.indexOf(a) + 1 || 99) - (SCHOOLS.indexOf(b) + 1 || 99) || a.localeCompare(b));
+      const high = x.top && l > x.top ? ` <small class="hint">above level ${x.top}, the highest your class normally reaches by now</small>` : "";
+      return box("glevel", x.key + "|" + l, n === 0, (l === 0 ? "Cantrips" : levelLabel(l)) + high, schools.map((sc) =>
+        box("gschool", x.key + "|" + l + "|" + sc, false, `<span class="sn" data-school="${esc(sc)}">${esc(sc)}</span>`,
+          here.filter((s) => s.school === sc).sort((a, b) => a.name.localeCompare(b.name)).map((s) =>
+            `<div class="gspell" data-name="${esc(s.name.toLowerCase())}">${tick(s.id, sel.includes(s.id), schoolName(s))}
+              <details><summary>About</summary><div class="stats">${spellStats(s)}</div><p class="desc">${esc(s.desc)}</p></details></div>`).join(""))).join(""));
+    }).join("");
+  }
+  // Numbers in the tab titles: spells shown, and how many of them are chosen
+  function countTree() {
+    document.querySelectorAll("#view-guide [data-tree]").forEach((el) => {
+      const rows = [...el.querySelectorAll(".gspell")], on = rows.filter((x) => x.querySelector("[data-tick]").checked).length;
+      el.querySelector("[data-treen]").textContent = rows.filter((x) => !x.hidden).length;
+      el.querySelector("[data-treesel]").textContent = on ? on + " chosen" : "";
+    });
+  }
+  document.addEventListener("toggle", (e) => {
+    const k = e.target.dataset && e.target.dataset.tree, find = $("#gfind");
+    if (k && !(find && find.value.trim())) treeOpen[k] = e.target.open; // tabs opened by a search are not remembered
+  }, true);
+
+  const guideViews = {
+    race() {
+      const r = guideRace();
+      return `<p>Start with who your character is.</p>
+        <div class="row"><label>Name <input type="text" data-g="name" value="${esc(g.name)}"></label></div>
+        <div class="row"><label>Race <select data-g="race">${gOpts([["", "Choose a race"]].concat(Object.keys(RACES).map((n) => [n, n]), [["*other", "Other (type it)"]]), g.race)}</select></label>
+          ${g.race === "*other" ? `<label>Race name <input type="text" data-g="raceName" value="${esc(g.raceName)}"></label>` : ""}
+          ${r && r.choice ? `<label>${esc(r.choice.label)} <select data-g="raceChoice">${gOpts([["", "Choose"]].concat(Object.keys(r.choice.options).map((k) => [k, k + " (" + r.choice.options[k].split("|")[0] + ")"])), g.raceChoice)}</select></label>` : ""}</div>
+        ${g.race === "*other" ? '<p class="hint">Add this race\'s traits on the sheet afterwards.</p>' : ""}
+        ${r ? `<div class="preview"><p><strong>Ability bonus:</strong> +1 to two abilities you choose, the same for every race</p>
+          <p><strong>Speed:</strong> ${r.speed} ft. <strong>Languages:</strong> ${esc(r.languages)}</p>
+          ${r.traits.map((t) => `<details><summary>${esc(t[0])}</summary><p class="desc">${esc(t[1])}</p></details>`).join("")}</div>` : ""}`;
+    },
+    cls() {
+      const cd = classDef(g.cls);
+      return `<p>Your class decides how you fight, what magic you have and which abilities you gain as you level up.</p>
+        <div class="gcards">${CLASS_NAMES.map((n) => {
+          const d = CLASSES[n], kind = d.mana && d.prowess ? "Mana and prowess" : d.mana ? "Mana" : "Prowess";
+          return `<button class="gcard${n === g.cls ? " sel" : ""}" data-gact="cls" data-v="${n}" aria-pressed="${n === g.cls}"><strong>${n}</strong>
+            <span>d${d.hitDie} hit die</span><span>${kind}</span><span>Best with ${ABIL_NAMES[d.mana && !d.prowess ? d.mana : d.hit]}</span></button>`;
+        }).join("")}
+          <button class="gcard${g.cls === "*other" ? " sel" : ""}" data-gact="cls" data-v="*other" aria-pressed="${g.cls === "*other"}"><strong>Other</strong><span>Homebrew class</span></button></div>
+        <div class="row">${g.cls === "*other" ? `<label>Class name <input type="text" data-g="clsName" value="${esc(g.clsName)}"></label>` : ""}
+          <label>Starting level <select data-g="level">${gOpts(range(1, 20).map((n) => [n, n]), g.level)}</select></label>
+          ${cd && g.level >= cd.subLevel ? `<label>${esc(cd.subName)} <input type="text" data-g="sub" value="${esc(g.sub)}" list="gsubs" placeholder="Choose or type"></label><datalist id="gsubs">${cd.subs.map((n) => `<option value="${esc(n)}">`).join("")}</datalist>` : ""}</div>
+        ${cd ? `<div class="preview"><p><strong>Saving throws:</strong> ${cd.saves.map((a) => ABIL_NAMES[a]).join(", ")}</p>
+          <p><strong>Armor:</strong> ${esc(cd.armor || "none")}. <strong>Weapons:</strong> ${esc(cd.weapons)}${cd.tools ? ". <strong>Tools:</strong> " + esc(cd.tools) : ""}</p>
+          <p><strong>Abilities at level ${g.level}:</strong> ${esc(featuresAt({ optional: [] }, g.cls, g.level).map((d) => d.name).join(", "))}</p></div>` : ""}`;
+    },
+    scores() {
+      const asi = asiCount(), left = pointsLeft();
+      const row = (a) => `<tr><td><span class="wide">${ABIL_NAMES[a]}</span><span class="narrow">${a.toUpperCase()}</span></td>
+          <td><span class="stepper"><button data-gact="pts" data-a="${a}" data-n="-1" aria-label="Lower ${ABIL_NAMES[a]}"${g.pts[a] <= MOD_MIN ? " disabled" : ""}>&minus;</button>
+            <strong class="buyv">${fmtMod(g.pts[a])}</strong><button data-gact="pts" data-a="${a}" data-n="1" aria-label="Raise ${ABIL_NAMES[a]}"${g.pts[a] >= MOD_MAX || left <= 0 ? " disabled" : ""}>+</button></span></td>
+          <td><label class="raceup"><input type="checkbox" data-tick value="${a}"${g.raceUp.includes(a) ? " checked" : ""} aria-label="Race bonus to ${ABIL_NAMES[a]}"> +1</label></td>
+          <td><strong class="gtotal" data-gout="mod:${a}"></strong></td></tr>`;
+      return `<p>Spend ${ABIL_POINTS} points on your ability modifiers. Each point is +1. Lowering a modifier gives you a point to spend somewhere else, and it can go below 0.</p>
+        ${asi ? `<p class="gnote">At level ${g.level} you also get ${asi} extra point${asi === 1 ? "" : "s"} from Ability Score Improvements. Leave ${asi === 1 ? "it" : "any"} unspent if you take ${asi === 1 ? "a feat" : "feats"} instead.</p>` : ""}
+        <div class="row"><span class="ptsleft${left < 0 ? " over" : ""}"><strong>${left}</strong> point${Math.abs(left) === 1 ? "" : "s"} left</span>
+          <button data-gact="suggest">Suggest for my class</button><button data-gact="zero">Reset to 0</button></div>
+        <section class="gpick" data-gmax="${RACE_UPS}" data-excl="raceup" data-gl="raceUp">
+        <p>Race bonus: +1 to two abilities. <small class="gcount" data-gcount>${g.raceUp.length} of ${RACE_UPS}</small></p>
+        <table class="gscores"><thead><tr><th>Ability</th><th>Points</th><th>Race</th><th>Modifier</th></tr></thead><tbody>${ABILS.map(row).join("")}</tbody></table></section>`;
+    },
+    skills() {
+      const fixed = fixedSkills();
+      return `<p>A background says what you did before adventuring. It also gives you two skills.</p>
+        <div class="row"><label>Background <input type="text" data-g="background" value="${esc(g.background)}" placeholder="e.g. Acolyte, Sailor, Soldier"></label></div>
+        ${fixed.length ? `<p class="gnote">${esc(g.race)} already gives you ${esc(fixed.join(", "))}.</p>` : ""}
+        ${skillGroups().map((x) => tickGroup("skills." + x.key, x.n, x.title, "", "skill",
+          `<div>${x.list.filter((n) => !fixed.includes(n)).map((n) => tick(n, g.skills[x.key].includes(n), `${n} <small>(${SKILLS.find((s) => s.name === n).abil.toUpperCase()})</small>`)).join("")}</div>`, g.skills[x.key].length)).join("")}
+        ${g.cls === "*other" ? '<p class="hint">Your homebrew class\'s own skills can be ticked on the sheet afterwards.</p>' : ""}
+        <label class="blk">Backstory (optional) <textarea rows="4" data-g="story">${esc(g.story)}</textarea></label>`;
+    },
+    choices(c) {
+      const n = expertiseCount(), skills = chosenSkills(), opts = optionalFeats();
+      return `<p>Decisions your class asks for. You can change any of these on the sheet later.</p>
+        ${n ? tickGroup("expertise", n, "Expertise", "Your proficiency bonus is doubled for these skills." + (skills.length < n ? " Choose your skills in the step before first." : ""), "exp",
+          `<div>${skills.map((s) => tick(s, g.expertise.includes(s), esc(s))).join("")}</div>`, g.expertise.length) : ""}
+        ${choiceFeats(c).map((d) => {
+          const key = featKey(g.cls, d.id), ch = c.choices[key];
+          const ask = d.ask ? `<label class="blk">${esc(d.ask)} <input type="text" data-gnote="${esc(key)}" value="${esc(ch.note)}"></label>` : "";
+          const about = `<details><summary>About ${esc(d.name)}</summary><p class="desc">${esc(d.desc)}</p></details>`;
+          if (!d.options) return `<section class="gpick"><h3>${esc(d.name)}</h3>${d.now ? `<p class="hint">${esc(atLevel(d.now, g.level))}</p>` : ""}${about}${ask}</section>`;
+          const list = d.options.filter((o) => (o.level || 0) <= g.level);
+          return tickGroup("pick:" + key, atLevel(d.picks, g.level), d.name, "", key, about + `<div class="optlist">${list.map((o) =>
+            `<label class="optrow"><input type="checkbox" data-tick value="${esc(o.name)}"${ch.picked.includes(o.name) ? " checked" : ""}><span><strong>${esc(o.name)}</strong> <span class="desc">${esc(o.desc)}</span></span></label>`).join("")}</div>` + ask, ch.picked.length);
+        }).join("")}
+        ${opts.length ? `<details class="gpick"${g.optional.length ? " open" : ""}><summary>Optional class abilities (ask your DM)</summary>${opts.map((d) =>
+          `<label class="optrow"><input type="checkbox" data-gopt="${esc(featKey(g.cls, d.id))}"${g.optional.includes(featKey(g.cls, d.id)) ? " checked" : ""}><span><strong>${esc(d.name)}</strong> <small>(level ${d.level})</small> <span class="desc">${esc(d.desc)}</span></span></label>`).join("")}</details>` : ""}`;
+    },
+    spells(c) {
+      const lim = spellLimits(c)[0];
+      return `${lim ? `<p><strong>${esc(lim.name)} level ${g.level}:</strong> ${esc(limitText(lim))}.</p>` : "<p>You learn some magic from your race or class choices.</p>"}
+        <p class="hint">You can choose any spell from any class, at any level.</p>
+        <div class="row"><label>Find a spell <input type="text" id="gfind" placeholder="Type part of a name"></label>
+          <label>Show <select id="gshow"><option value="">All spells</option>${Object.keys(CLASS_SPELLS).map((n) => `<option value="${n}">${n} list</option>`).join("")}</select></label></div>
+        <p class="row"><button data-gact="open-all">Expand all</button><button data-gact="close-all">Collapse all</button></p>
+        ${spellGroups(c).map((x) => tickGroup("spells." + x.key, Math.min(x.n, x.list.length), x.title, x.note, "spell", guideSpellTree(x), g.spells[x.key].length)).join("")}`;
+    },
+    gear() {
+      const cd = classDef(g.cls);
+      return `<p>Pick your starting gear. It goes in your inventory, and any armor and shield are put on for you.</p>
+        ${cd ? cd.kit.map((o, i) => {
+          const k = g.cls + i, at = o.length === 1 ? 0 : own(g.gear, k), t = at == null ? "" : o[at];
+          return `<div class="row">${o.length === 1 ? `<span>${esc(o[0].replace(/ \+ /g, ", "))}</span>` :
+            `<select data-gear="${esc(k)}" aria-label="Equipment choice ${i + 1}"><option value="">Choose one</option>${o.map((x, j) => `<option value="${j}"${at === j ? " selected" : ""}>${esc(x.replace(/ \+ /g, ", "))}</option>`).join("")}</select>`}
+            ${t && gearNeedsName(t) ? `<label>Which? <input type="text" data-g="gearText.${esc(k)}" value="${esc(g.gearText[k] || "")}" placeholder="e.g. ${/two/i.test(t) ? "Mace, Spear" : "Mace"}"></label>` : ""}</div>`;
+        }).join("") : ""}
+        <label class="blk">Anything else, one item per line (from your background, for example) <textarea rows="4" data-g="extra">${esc(g.extra)}</textarea></label>`;
+    },
+    review(c) {
+      const todo = guideTodo(c), self = [], hand = /^(Add (it|these) yourself|On this sheet, (that is two|add 1)).*$/m;
+      if (classDef(g.cls)) featuresAt(c, g.cls, g.level).forEach((d) => { const m = d.desc.match(hand); if (m && d.id !== "primal-champion") self.push(d.name + ": " + m[0] + (d.now ? " (" + atLevel(d.now, g.level) + ")" : "")); });
+      if (c.book.length) self.push("Spellbook: open the Magic tab and tick up to " + wizardLimit(c).prepared + " spells to prepare for the day");
+      const skills = SKILLS.filter((s) => c.skills[s.id].prof).map((s) => s.name + (c.skills[s.id].exp ? " (expertise)" : ""));
+      const li = (k, v) => (v ? `<tr><th>${k}</th><td>${esc(v)}</td></tr>` : "");
+      return `<h3>${esc(c.name)}</h3><table class="greview"><tbody>
+        ${li("Race", c.race)}${li("Class", classSummary(c) + (c.cls ? ", level " + c.level : ""))}${li("Background", g.background)}
+        ${li("Abilities", ABILS.map((a) => a.toUpperCase() + " " + fmtMod(mod(c.abilities[a]))).join(", "))}
+        ${li("Hit points", c.hp.max)}${li("Armor class", armorClass(c))}${li("Mana", maxMana(c))}${li("Prowess", maxProwess(c))}
+        ${li("Skills", skills.join(", "))}${c.spells.length ? `<tr><th>Spells</th><td>${c.spells.map(findSpell).filter(Boolean).map(schoolName).join(", ")}</td></tr>` : ""}
+        ${li("Equipment", c.inventory.map((x) => x.name).join(", "))}</tbody></table>
+        ${todo.length ? `<div class="gnote"><strong>Still open.</strong> You can finish these now or later on the sheet.<ul>${todo.map((t) => `<li><button class="linkbtn" data-gact="go" data-v="${t[0]}">${esc(t[1])}</button></li>`).join("")}</ul></div>` : '<p class="gnote">Everything is filled in.</p>'}
+        ${self.length ? `<div><strong>To add by hand on the sheet</strong><ul>${self.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}`;
+    }
+  };
+  const canLeave = () => g.step !== "cls" || (g.cls && (g.cls !== "*other" || str(g.clsName)));
+  function renderGuide() {
+    const c = buildGuide(), steps = guideSteps(c);
+    if (!steps.includes(g.step)) g.step = "review";
+    const at = steps.indexOf(g.step), hasClass = g.cls && (g.cls !== "*other" || str(g.clsName));
+    saveGuide();
+    $("#view-guide").innerHTML = `<div class="panel guide" data-help="create">
+      <div class="ghead"><h2>Guided creation</h2><span class="spellbtns"><button data-gact="exit">Save and exit</button><button data-gact="restart">Start over</button></span></div>
+      <ol class="gsteps">${steps.map((s, i) => `<li><button data-gact="go" data-v="${s}"${i === at ? ' class="active" aria-current="step"' : ""}${i > 1 && !hasClass ? " disabled" : ""}><span class="gnum">${i + 1}</span> ${esc(STEP_NAMES[s])}</button></li>`).join("")}</ol>
+      <h3 class="gtitle" tabindex="-1">Step ${at + 1} of ${steps.length}: ${esc(STEP_NAMES[g.step])}</h3>
+      <div class="gbody">${guideViews[g.step](c)}</div>
+      <div class="gfoot"><button data-gact="back"${at === 0 ? " disabled" : ""}>Back</button><span class="gsum" data-gout="sum"></span>
+        ${g.step === "review" ? '<button class="lvlup" data-gact="create">Create character</button>' : `<button class="lvlup" data-gact="next"${canLeave() ? "" : " disabled"}>Next</button>`}</div>
+    </div>`;
+    refreshGuide();
+  }
+  // Update numbers and which boxes can be ticked without redrawing (so typing and clicking never lose their place)
+  function refreshGuide() {
+    const c = buildGuide();
+    document.querySelectorAll("#view-guide [data-gout]").forEach((el) => {
+      const k = el.dataset.gout.split(":"), a = k[1];
+      if (k[0] === "mod") el.textContent = fmtMod(mod(c.abilities[a]));
+      if (k[0] === "sum") el.textContent = (g.cls ? classSummary(c) + " " + c.level + " · " : "") + "HP " + c.hp.max + " · AC " + armorClass(c) +
+        (classDef(g.cls) && CLASSES[g.cls].mana ? " · Mana " + maxMana(c) : "") + (classDef(g.cls) && CLASSES[g.cls].prowess ? " · Prowess " + maxProwess(c) : "");
+    });
+    const groups = [...document.querySelectorAll("#view-guide [data-gmax]")], used = {};
+    const boxes = (el) => [...el.querySelectorAll("[data-tick]")];
+    groups.forEach((el) => boxes(el).forEach((b) => { if (b.checked) used[el.dataset.excl + "|" + b.value] = el; }));
+    groups.forEach((el) => {
+      const n = boxes(el).filter((b) => b.checked).length, max = +el.dataset.gmax;
+      el.querySelector("[data-gcount]").textContent = n + " of " + max;
+      el.classList.toggle("full", n >= max);
+      boxes(el).forEach((b) => { const o = used[el.dataset.excl + "|" + b.value]; b.disabled = !b.checked && (n >= max || (!!o && o !== el)); });
+    });
+    countTree();
+    const next = $('#view-guide [data-gact="next"]');
+    if (next) next.disabled = !canLeave();
+  }
+  function guideGo(step) {
+    g.step = step;
+    renderGuide();
+    window.scrollTo(0, 0);
+    const t = $("#view-guide .gtitle");
+    if (t) t.focus({ preventScroll: true });
+  }
+
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-gact]");
+    if (!b) return;
+    const act = b.dataset.gact, v = b.dataset.v;
+    if (act === "start") { g = g || newGuide(); view = "guide"; render(); window.scrollTo(0, 0); return; }
+    if (!g) return;
+    const steps = guideSteps(buildGuide()), at = steps.indexOf(g.step);
+    if (act === "next" && steps[at + 1]) return guideGo(steps[at + 1]);
+    if (act === "back" && at > 0) return guideGo(steps[at - 1]);
+    if (act === "go") return guideGo(v);
+    if (act === "open-all" || act === "close-all") {
+      document.querySelectorAll("#view-guide [data-tree]").forEach((el) => { el.open = act === "open-all"; treeOpen[el.dataset.tree] = el.open; });
+      return;
+    }
+    if (act === "exit") { view = "list"; render(); return; }
+    if (act === "restart") { if (confirm("Start over? This clears everything chosen so far.")) { g = newGuide(); guideGo("race"); } return; }
+    if (act === "create") {
+      const c = buildGuide();
+      characters.push(c);
+      currentId = c.id;
+      saveChars();
+      g = null;
+      saveGuide();
+      view = "sheet";
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (act === "cls" && v !== g.cls) { g.cls = v; g.sub = ""; }
+    if (act === "pts" && (+b.dataset.n < 0 || pointsLeft() > 0)) g.pts[b.dataset.a] = clamp(g.pts[b.dataset.a] + +b.dataset.n, MOD_MIN, MOD_MAX);
+    if (act === "zero") g.pts = byAbil(0);
+    if (act === "suggest") suggestScores();
+    renderGuide();
+    // Keep keyboard focus on the button that was pressed
+    const again = [...document.querySelectorAll("#view-guide [data-gact]")].find((x) => x.dataset.gact === act && x.dataset.v === v && x.dataset.a === b.dataset.a && x.dataset.n === b.dataset.n);
+    if (again) again.focus({ preventScroll: true });
+  });
+  // Spell step: search box and class list filter. Ticked spells always stay visible when only the class filter is on.
+  function filterSpells() {
+    const q = $("#gfind").value.trim().toLowerCase(), cls = $("#gshow").value, ids = cls ? CLASS_SPELLS[cls].map((n) => "b:" + n) : null;
+    document.querySelectorAll("#view-guide .gspell").forEach((el) => {
+      const box = el.querySelector("[data-tick]");
+      el.hidden = (!!q && el.dataset.name.indexOf(q) < 0) || (!!ids && !ids.includes(box.value) && !box.checked);
+    });
+    document.querySelectorAll("#view-guide [data-tree]").forEach((el) => {
+      el.hidden = ![...el.querySelectorAll(".gspell")].some((x) => !x.hidden);
+      if (el.dataset.was == null) el.dataset.was = el.open ? "1" : ""; // how it was before the search
+      const k = el.dataset.tree;
+      if (q) el.open = true;
+      else { el.open = k in treeOpen ? treeOpen[k] : !!el.dataset.was; delete el.dataset.was; }
+    });
+    countTree();
+  }
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t.id === "gfind") { filterSpells(); return; }
+    if (!g || view !== "guide" || t.tagName === "SELECT" || t.type === "checkbox") return;
+    if (t.dataset.gnote) { (g.choices[t.dataset.gnote] = g.choices[t.dataset.gnote] || { note: "", picked: [] }).note = t.value; }
+    else if (t.dataset.g) setPath(g, t.dataset.g, t.type === "number" ? clamp(parseInt(t.value, 10) || 0, +t.min, +t.max) : t.value);
+    else return;
+    refreshGuide();
+    saveGuide();
+  });
+  document.addEventListener("change", (e) => {
+    const t = e.target, d = t.dataset;
+    if (!g || view !== "guide") return;
+    if (t.id === "gshow") { filterSpells(); return; }
+    if (d.tick != null) {
+      const box = t.closest("[data-gl]"), path = box.dataset.gl, vals = [...box.querySelectorAll("[data-tick]")].filter((x) => x.checked).map((x) => x.value);
+      if (path.indexOf("pick:") === 0) { const k = path.slice(5); (g.choices[k] = g.choices[k] || { note: "", picked: [] }).picked = vals; }
+      else setPath(g, path, vals);
+      refreshGuide();
+      saveGuide();
+      return;
+    }
+    if (d.gopt) {
+      g.optional = g.optional.filter((x) => x !== d.gopt);
+      if (t.checked) g.optional.push(d.gopt);
+      renderGuide();
+      return;
+    }
+    if (t.tagName !== "SELECT") return;
+    if (d.gear) { if (t.value === "") delete g.gear[d.gear]; else g.gear[d.gear] = +t.value; }
+    else if (d.g) {
+      setPath(g, d.g, d.g === "level" ? +t.value : t.value);
+      if (d.g === "race") g.raceChoice = "";
+    } else return;
+    renderGuide();
+    const same = [...document.querySelectorAll("#view-guide select")].find((x) => x.dataset.g === d.g && x.dataset.gear === d.gear);
+    if (same) same.focus({ preventScroll: true });
+  });
+
+  /* ============================================================
      Start
      ============================================================ */
   (function init() {
-    const saved = load(KEY_CHARS, []);
-    characters = (Array.isArray(saved) ? saved : []).map(repair);
     const cu = load(KEY_CUSTOM, {}) || {};
     custom = {
       spells: Array.isArray(cu.spells) ? cu.spells : [],
@@ -2428,8 +3546,11 @@
       abilities: Array.isArray(cu.abilities) ? cu.abilities : [],
       items: Array.isArray(cu.items) ? cu.items : []
     };
+    const saved = load(KEY_CHARS, []);
+    characters = (Array.isArray(saved) ? saved : []).map(repair);
     const u = load(KEY_UI, {});
     ui = u && typeof u === "object" && !Array.isArray(u) ? u : {};
+    g = loadGuide();
     render();
   })();
 })();

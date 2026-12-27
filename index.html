@@ -6,6 +6,7 @@
   <title>Offline Character Sheets</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 4 58 19v26L32 60 6 45V19z' fill='%234a4458' stroke='%23d8d4c4' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M32 4v56M6 19l52 26M58 19 6 45' stroke='%23d8d4c4' stroke-width='2' opacity='.6'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="sheet-files/style.css">
+  <link rel="stylesheet" href="sheet-files/themes.css">
   <!-- Loaded here, before the page is drawn, so a saved dark theme never flashes white -->
   <script src="sheet-files/theme.js"></script>
 </head>
@@ -15,16 +16,24 @@
     <nav>
       <button data-nav="list">Characters</button>
       <button data-nav="custom">Custom Content</button>
+      <button type="button" id="guideBtn" aria-pressed="false" title="Explains what each tab does">Guide</button>
     </nav>
-    <!-- Dark mode, page color and tab color buttons are added here by theme.js -->
+    <!-- The Visuals menu is added here by theme.js -->
     <div id="themeBar" class="themebar"></div>
   </header>
 
   <!-- Shows the result of the Roll buttons (skills, ability checks, to hit) -->
+  <div id="srNote" class="sronly" role="status"></div>
   <div id="rollBar" class="rollbar" hidden>
     <div id="rollLatest"></div>
     <div id="rollHistory"></div>
     <button type="button" id="rollClear">Clear</button>
+  </div>
+
+  <!-- Shown while the Guide is open -->
+  <div id="helpBar" class="helpbar" hidden>
+    <span>Each card explains the tab it covers.</span>
+    <button type="button" id="helpClose">Close guide</button>
   </div>
 
   <div class="layout">
@@ -32,13 +41,16 @@
       <section id="view-list"></section>
       <section id="view-sheet" hidden></section>
       <section id="view-custom" hidden></section>
+      <section id="view-guide" hidden></section>
     </main>
   </div>
 
   <input type="file" id="importFile" accept=".json,application/json" hidden>
 
   <script src="sheet-files/spells.js"></script>
+  <script src="sheet-files/classes.js"></script>
+  <script src="sheet-files/help.js"></script>
   <script src="sheet-files/app.js"></script>
-  <p class="hint" style="text-align:center;margin:24px 12px">Spell text from the System Reference Document 5.1 &copy; Wizards of the Coast LLC, used under the <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">Creative Commons Attribution 4.0 license</a>.</p>
+  <p class="hint" style="text-align:center;margin:24px 12px">Spell and class text from the System Reference Document 5.1 &copy; Wizards of the Coast LLC, used under the <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">Creative Commons Attribution 4.0 license</a>. Class abilities are changed to use mana and prowess.</p>
 </body>
 </html>
